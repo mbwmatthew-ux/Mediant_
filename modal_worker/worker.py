@@ -10218,14 +10218,26 @@ Return JSON only (no markdown):
     try:
         _coach_client = ac.Anthropic(api_key=anthropic_api_key)
         _coach_messages = [{"role": "user", "content": coach_prompt}]
+        # Right-sized from real usage (P0 economic-usability pass, 2026-11-26),
+        # not a guess: the densest real coaching call on file (40 flags, two
+        # independent live validation runs) used 8,351 and 4,884 output
+        # tokens. 12,000 keeps ~44% headroom over the largest ever observed
+        # while cutting this call's worst-case reservation from $0.24 to
+        # $0.18 -- the difference that lets the cached-score path fit under
+        # the $0.25 job budget. If a real response is ever actually cut off
+        # at this ceiling, stop_reason=="max_tokens" below catches it and the
+        # existing repair_truncated_json path (shared with the score-read
+        # call) salvages only fully-closed coaching entries, never a
+        # truncated one -- same safety net, not new code.
+        _COACH_MAX_TOKENS = 12_000
         _coach_reserved_usd, _coach_budget_ok = reserve_claude_call_budget(
-            _coach_client, CLAUDE_MODEL, _coach_messages, max_output_tokens=16000, budget=budget)
+            _coach_client, CLAUDE_MODEL, _coach_messages, max_output_tokens=_COACH_MAX_TOKENS, budget=budget)
         if not _coach_budget_ok:
             print("[compare_and_coach_claude] budget exhausted or uncountable "
                   "— using templates instead of the coaching call")
             raise RuntimeError("paid-call budget exhausted before the coaching call")
         msg = _coach_client.messages.create(
-            model=CLAUDE_MODEL, max_tokens=16000,
+            model=CLAUDE_MODEL, max_tokens=_COACH_MAX_TOKENS,
             messages=_coach_messages,
         )
         usage = getattr(msg, "usage", None)
@@ -10238,6 +10250,16 @@ Return JSON only (no markdown):
         # See _call_claude_score_batch: adaptive thinking can put a thinking
         # block before the text block, so filter by type rather than index.
         coach_raw = "".join(block.text for block in msg.content if block.type == "text")
+        if getattr(msg, "stop_reason", None) == "max_tokens":
+            # Detected, not silently accepted: extract_json_object's
+            # repair_truncated_json (shared with the score-read call) only
+            # ever salvages fully-closed coaching entries, so a truncated
+            # LAST entry is dropped, never kept half-written -- the indices
+            # it drops simply fall through to this function's existing
+            # per-flag template fallback below, the same safe default an
+            # outright API failure already gets.
+            print(f"[compare_and_coach_claude] coaching response hit max_tokens "
+                  f"({len(coach_raw):,} chars) — salvaging complete entries only")
         parsed = extract_json_object(coach_raw)
         for c in (parsed or {}).get("coaching", []):
             if isinstance(c, dict) and isinstance(c.get("i"), (int, float)):

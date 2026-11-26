@@ -34,6 +34,7 @@ sys.modules["numpy"] = np
 CALL_COUNT = {"create": 0, "stream": 0, "count_tokens": 0}
 STREAM_USAGE = {"input_tokens": 1000, "output_tokens": 500}  # fixed per fake call
 COUNT_TOKENS_CONFIG = {"input_tokens": 1200, "should_fail": False}
+CREATE_RESPONSE_CONFIG = {"truncate_after_entries": None, "output_tokens": 500}
 
 
 class _FakeTokenCount:
@@ -54,11 +55,11 @@ class _FakeBlock:
 
 
 class _FakeMessage:
-    def __init__(self, text, usage, model="claude-sonnet-5"):
+    def __init__(self, text, usage, model="claude-sonnet-5", stop_reason="end_turn"):
         self.content = [_FakeBlock(text)]
         self.usage = usage
         self.model = model
-        self.stop_reason = "end_turn"
+        self.stop_reason = stop_reason
 
 
 class _FakeStream:
@@ -86,9 +87,19 @@ class _FakeMessages:
         CALL_COUNT["create"] += 1
         prompt = kw["messages"][0]["content"]
         idxs = [int(x) for x in re.findall(r'^\[(\d+)\] ', prompt, re.M)]
-        return _FakeMessage(
-            json.dumps({"coaching": [{"i": i, "title": f"T{i}", "body": "A. B."} for i in idxs]}),
-            _FakeUsage(1000, 500))
+        full = json.dumps({"coaching": [{"i": i, "title": f"T{i}", "body": "A. B."} for i in idxs]})
+        if CREATE_RESPONSE_CONFIG["truncate_after_entries"] is not None:
+            # Simulate a real max_tokens cutoff: keep only the first N
+            # complete coaching entries as a valid array, then truncate the
+            # text mid-next-entry (an open "{" with no closing brace) --
+            # exactly the shape repair_truncated_json is built to handle,
+            # not a hand-picked "already valid" shortened string.
+            n = CREATE_RESPONSE_CONFIG["truncate_after_entries"]
+            kept = [{"i": i, "title": f"T{i}", "body": "A. B."} for i in idxs[:n]]
+            text = '{"coaching": [' + ", ".join(json.dumps(k) for k in kept) + ', {"i": 999, "ti'
+            return _FakeMessage(text, _FakeUsage(1000, CREATE_RESPONSE_CONFIG["output_tokens"]),
+                                 stop_reason="max_tokens")
+        return _FakeMessage(full, _FakeUsage(1000, 500))
 
     def stream(self, **kw):
         CALL_COUNT["stream"] += 1
@@ -410,6 +421,50 @@ check("compare_and_coach_claude with budget=None (no tracking) behaves exactly a
           beats_per_measure=BPM_M, start_measure=START, end_measure=END,
           dtw_verified=True)) == len(flags_degraded), "")
 
+# ── 7b. Truncation safety (Task 1, economic-usability pass): a coaching ──
+# response cut off by max_tokens must not produce a misleading report --
+# only fully-closed entries survive, the rest fall through to the SAME
+# per-flag template fallback a dropped/failed call already gets.
+e_multi = perform(sc)
+for idx, shift in ((4, -34), (8, -30), (12, 28)):
+    e_multi[idx]["cents_offset"] = shift
+aligned_multi = w.dtw_align_to_score(e_multi, sc, START, BPM_M, end_measure=END)
+acc_multi = {}
+for ev in aligned_multi:
+    r = acc_multi.setdefault(ev["measure"], {"start": ev["time_sec"], "end": ev["time_sec"]})
+    r["start"] = min(r["start"], ev["time_sec"]); r["end"] = max(r["end"], ev["time_sec"])
+items_multi = sorted(acc_multi.items())
+ranges_multi = [{"measure": m, "start": r["start"],
+                  "end": (items_multi[i + 1][1]["start"] if i + 1 < len(items_multi) else r["end"] + SPB)}
+                 for i, (m, r) in enumerate(items_multi)]
+
+CREATE_RESPONSE_CONFIG["truncate_after_entries"] = 1  # keep entry 0 complete, cut entry 1 mid-write
+CREATE_RESPONSE_CONFIG["output_tokens"] = 12_000       # simulates actually hitting the new ceiling
+flags_truncated = w.compare_and_coach_claude(
+    score=sc, aligned=aligned_multi, alignment_ranges=ranges_multi, tempo={"bpm": 120},
+    piece_title="Diag", composer="X", instrument="clarinet",
+    gemini_assessment=dict(EMPTY_GEMINI), anthropic_api_key="fake-key",
+    beats_per_measure=BPM_M, start_measure=START, end_measure=END,
+    dtw_verified=True, budget=w.PaidCallBudget(10.00))
+CREATE_RESPONSE_CONFIG["truncate_after_entries"] = None
+check("a truncated coaching response still produces one flag per real issue "
+      "(none silently dropped from the report)", ">= 2 flags",
+      len(flags_truncated) >= 2, f"got {len(flags_truncated)} flags")
+check("no flag's body is a cut-off fragment -- the dropped (truncated) entry "
+      "falls through to the existing safe template, not a half sentence",
+      "no truncated text", all(not f["body"].rstrip().endswith('"ti') for f in flags_truncated),
+      str([f["body"] for f in flags_truncated]))
+bodies_truncated = [f["body"] for f in flags_truncated]
+# Title can't be used to tell real-coached from template here: intonation
+# flags validate their title against the direction word regardless of what
+# Claude wrote (see the iss["type"]=="intonation" block below), so a fake
+# "T0" title is correctly overridden either way -- body is not, and is
+# where this mechanism is actually visible.
+check("exactly the one entry that completed before truncation kept its real "
+      "coached body ('A. B.'); every other flag used its own template body",
+      "exactly 1 real body", bodies_truncated.count("A. B.") == 1,
+      str(bodies_truncated))
+
 # ── 8. evaluate_with_gemini: real counting (Task 1) -- fit and exhausted cases ──
 GEMINI_CALL_COUNT["count_tokens"] = 0
 GEMINI_CALL_COUNT["generate"] = 0
@@ -475,21 +530,46 @@ check(f"ONE realistic score-batch reservation (${one_score_batch_reservation:.4f
       else "unexpectedly fit")
 
 # Cached path: score reading is skipped entirely (cached_score_notes used
-# directly) -- only 1 Gemini call (max_tokens=40000) + 1 coaching call
-# (max_tokens=16000) are paid. Realistic counted inputs from the same real
-# production log: Gemini ~8,358 tokens (video+text), coaching ~1,946 tokens.
+# directly) -- only 1 Gemini call + 1 coaching call are paid.
+# Gemini: gemini-2.5-flash is GEMINI_MODELS[0] and is tried FIRST with
+# thinkingBudget=0 -> maxOutputTokens=16384 (the TYPICAL case, matches real
+# evidence: max observed total usage ~17,439 tokens across prompt+output).
+# The 40,000-ceiling config is a FALLBACK only reached if the API rejects
+# thinkingConfig outright (untested in production, no thinking cap in that
+# branch either) -- reported separately as the worst case, not conflated
+# with the common path.
+# Coaching: right-sized this pass from 16,000 to 12,000 (see the max_tokens
+# comment at its call site) -- real max observed output 8,351 tokens.
+# Realistic counted inputs from the same real production log used above:
+# Gemini ~8,358 tokens (video+text), coaching ~1,946 tokens.
 REALISTIC_GEMINI_INPUT_TOKENS = 8_358
 REALISTIC_COACHING_INPUT_TOKENS = 1_946
-gemini_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 40_000)
-coaching_reservation = w.actual_claude_call_cost_usd(REALISTIC_COACHING_INPUT_TOKENS, 16_000)
-cached_budget = w.PaidCallBudget(JOB_BUDGET_USD)
-fits_gemini = cached_budget.try_reserve(gemini_reservation)
-fits_coaching = cached_budget.try_reserve(coaching_reservation) if fits_gemini else False
-check(f"cached-score path: Gemini (${gemini_reservation:.4f}) + coaching (${coaching_reservation:.4f}) "
-      f"= ${gemini_reservation + coaching_reservation:.4f} against the ${JOB_BUDGET_USD:.2f} job budget",
-      "does NOT both fit", not (fits_gemini and fits_coaching),
-      f"gemini_fits={fits_gemini} coaching_fits={fits_coaching} "
-      f"total=${gemini_reservation + coaching_reservation:.4f}")
+gemini_typical_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 16_384)
+gemini_worstcase_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 40_000)
+coaching_reservation = w.actual_claude_call_cost_usd(REALISTIC_COACHING_INPUT_TOKENS, 12_000)
+
+cached_budget_typical = w.PaidCallBudget(JOB_BUDGET_USD)
+fits_gemini_typical = cached_budget_typical.try_reserve(gemini_typical_reservation)
+fits_coaching_after_typical = cached_budget_typical.try_reserve(coaching_reservation) if fits_gemini_typical else False
+check(f"cached-score path, TYPICAL case: Gemini (${gemini_typical_reservation:.4f}, "
+      f"flash's normal 16384-token config) + coaching (${coaching_reservation:.4f}, "
+      f"right-sized to 12000) = ${gemini_typical_reservation + coaching_reservation:.4f} "
+      f"against the ${JOB_BUDGET_USD:.2f} job budget",
+      "BOTH fit", fits_gemini_typical and fits_coaching_after_typical,
+      f"gemini_fits={fits_gemini_typical} coaching_fits={fits_coaching_after_typical} "
+      f"total=${gemini_typical_reservation + coaching_reservation:.4f} "
+      f"remaining=${cached_budget_typical.remaining_usd():.4f}")
+
+cached_budget_worst = w.PaidCallBudget(JOB_BUDGET_USD)
+fits_gemini_worst = cached_budget_worst.try_reserve(gemini_worstcase_reservation)
+fits_coaching_after_worst = cached_budget_worst.try_reserve(coaching_reservation) if fits_gemini_worst else False
+check(f"cached-score path, WORST case: Gemini (${gemini_worstcase_reservation:.4f}, "
+      f"the rare 40000-token thinkingConfig-rejected fallback) + coaching "
+      f"(${coaching_reservation:.4f}) = ${gemini_worstcase_reservation + coaching_reservation:.4f} "
+      f"against the ${JOB_BUDGET_USD:.2f} job budget",
+      "does NOT both fit", not (fits_gemini_worst and fits_coaching_after_worst),
+      f"gemini_fits={fits_gemini_worst} coaching_fits={fits_coaching_after_worst} "
+      f"total=${gemini_worstcase_reservation + coaching_reservation:.4f}")
 
 # ── report ──
 width = max(len(r[0]) for r in ROWS) + 2

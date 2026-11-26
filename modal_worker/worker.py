@@ -353,7 +353,40 @@ image = image.add_local_python_source(
 #      threads racing for the same remaining budget can never both succeed
 #      against stale state -- the check and the deduction are one atomic
 #      operation, not read-then-write.
-MEDIANT_MAX_ANALYSIS_SPEND_USD = float(os.environ.get("MEDIANT_MAX_ANALYSIS_SPEND_USD", "3.50"))
+#
+# Hardening pass, same day: the first version of this fix reserved input
+# cost from a hand-rolled, deliberately padded ESTIMATE (num_images x
+# Anthropic's documented 1568-token-per-image ceiling, or a flat 50,000
+# for Gemini). That is a real worst-case bound, but it is not what the
+# provider will actually charge, and $3.50 was sized specifically to
+# tolerate that padding's slack -- which is itself an unsafe default: it
+# authorizes roughly 14x the $0.25 the owner test was actually approved
+# for, implicitly, every time this code runs. Replaced with REAL input
+# counts from each provider's own (free, non-billed) token-counting
+# endpoint -- Anthropic's client.messages.count_tokens, Gemini's
+# :countTokens -- called with the exact messages/parts that will be sent,
+# so the input side of the reservation is no longer a guess. If a count
+# can't be obtained (network error, unexpected response shape), the call
+# fails closed: no generation request is sent, and the caller's EXISTING
+# degradation path runs (unresolved/error shape), same as an exhausted
+# budget. The output side is unchanged and cannot be "counted" in
+# advance by anyone -- it still reserves each call's own existing
+# max_tokens/maxOutputTokens ceiling, the real worst case the API will
+# ever return.
+#
+# $0.25 is the approved owner-test figure, not a production pricing
+# target -- raising it is a separate, conscious decision (env var),
+# never this code's default.
+#
+# Verified (test_cost_control.py, section 10, zero paid calls): at $0.25,
+# with REAL counted input and the pipeline's own unchanged max_tokens
+# ceilings, NEITHER path currently fits. One uncached score-batch read
+# alone reserves ~$0.996 (max_tokens=64000 dominates); the cached path's
+# Gemini call (~$0.10) plus the coaching call (~$0.25, max_tokens=16000)
+# together exceed $0.25 too. This is not a bug to silently work around
+# here (no max_tokens changes, no model swaps) -- it is the honest
+# answer this hardening pass was asked to produce.
+MEDIANT_MAX_ANALYSIS_SPEND_USD = float(os.environ.get("MEDIANT_MAX_ANALYSIS_SPEND_USD", "0.25"))
 MEDIANT_MAX_RESOLUTION_CALLS = int(os.environ.get("MEDIANT_MAX_RESOLUTION_CALLS", "8"))
 
 # claude-sonnet-5, standard pricing (the $2/$10 intro rate expired 2026-08-31).
@@ -363,10 +396,14 @@ CLAUDE_SONNET_5_OUTPUT_PER_TOKEN = 15.00 / 1_000_000
 # modal_worker/evaluate_gemini_crosscheck.py, same constants, same source).
 GEMINI_FLASH_INPUT_PER_TOKEN = 0.30 / 1_000_000
 GEMINI_FLASH_OUTPUT_PER_TOKEN = 2.50 / 1_000_000
-# Anthropic's own documented per-image token ceiling at the standard tier
-# (max_edge=1568 -> max_tokens=1568 per image) -- an authoritative upper
-# bound for the image half of a vision call's input, not a guess.
-CLAUDE_MAX_TOKENS_PER_IMAGE = 1568
+# No hand-rolled per-image token constant here anymore (there was one,
+# 1568, Anthropic's documented per-image ceiling at the standard tier) --
+# whether that figure was accurate is now moot, since
+# reserve_claude_call_budget counts the real input tokens for this exact
+# request via Anthropic's own count_tokens endpoint instead of estimating
+# from image count. Real counting is strictly better than checking a
+# static assumption against reality once, so the assumption was removed
+# rather than verified and kept.
 
 
 class PaidCallBudget:
@@ -411,45 +448,76 @@ class PaidCallBudget:
             return self._spent_usd
 
 
-def estimate_claude_call_cost_usd(num_images: int, prompt_chars: int, max_output_tokens: int) -> float:
-    """
-    Conservative (worst-case) cost estimate for one Claude vision call,
-    computed BEFORE the request is sent. Image tokens use Anthropic's own
-    documented per-image ceiling (authoritative, not a guess); prompt text
-    uses chars/4 (a standard conservative estimate -- real English text
-    tokenizes to fewer tokens per char than this, so it never undercounts).
-    Output uses the call's own max_tokens parameter, which is the real
-    worst case the API will ever return for that request.
-    """
-    input_tokens = num_images * CLAUDE_MAX_TOKENS_PER_IMAGE + prompt_chars / 4
-    return (input_tokens * CLAUDE_SONNET_5_INPUT_PER_TOKEN
-            + max_output_tokens * CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)
-
-
 def actual_claude_call_cost_usd(input_tokens: int, output_tokens: int) -> float:
     return (input_tokens * CLAUDE_SONNET_5_INPUT_PER_TOKEN
             + output_tokens * CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)
 
 
-def estimate_gemini_call_cost_usd(max_output_tokens: int) -> float:
-    """
-    Conservative cost estimate for the one Gemini video+score call per
-    analysis. Unlike the Claude vision calls, this codebase has no
-    documented per-second or per-frame token ceiling for Gemini video
-    input to anchor an estimate the way CLAUDE_MAX_TOKENS_PER_IMAGE does --
-    so this deliberately pads generously (50,000 input tokens, well above
-    the ~8-17K seen on real recordings so far) rather than compute a
-    precise figure this codebase cannot yet back with a documented source.
-    Output uses the call's own maxOutputTokens, the real worst case.
-    """
-    generous_input_tokens = 50_000
-    return (generous_input_tokens * GEMINI_FLASH_INPUT_PER_TOKEN
-            + max_output_tokens * GEMINI_FLASH_OUTPUT_PER_TOKEN)
-
-
 def actual_gemini_call_cost_usd(input_tokens: int, output_tokens: int) -> float:
     return (input_tokens * GEMINI_FLASH_INPUT_PER_TOKEN
             + output_tokens * GEMINI_FLASH_OUTPUT_PER_TOKEN)
+
+
+def reserve_claude_call_budget(client, model: str, messages: list, max_output_tokens: int,
+                                budget: "PaidCallBudget | None") -> tuple[float, bool]:
+    """
+    Counts this exact request's real input tokens via Anthropic's own
+    count_tokens endpoint (free, non-billed -- not the paid generation call)
+    and reserves (counted input + the request's own max_output_tokens
+    ceiling, the real worst case for output) against `budget`.
+
+    Returns (reserved_usd, True) if the caller may proceed -- reconcile
+    with budget.settle(reserved_usd, actual_cost) once the real call
+    completes. Returns (0.0, False) if the caller must NOT send the
+    request: either the count itself failed (fails closed -- an uncounted
+    input is not a bounded one, so this is treated the same as "can't
+    afford it", never as "assume it's fine") or the budget is exhausted.
+    budget=None means no tracking is wanted at all -- always proceeds,
+    exactly like the call looked before this fix existed.
+    """
+    if budget is None:
+        return 0.0, True
+    try:
+        counted = client.messages.count_tokens(model=model, messages=messages)
+        input_tokens = counted.input_tokens
+    except Exception as e:
+        print(f"[count_tokens] Claude input count failed — failing closed, no request sent: {e}")
+        return 0.0, False
+    reserved_usd = actual_claude_call_cost_usd(input_tokens, max_output_tokens)
+    if not budget.try_reserve(reserved_usd):
+        print(f"[count_tokens] budget exhausted (remaining=${budget.remaining_usd():.4f}, "
+              f"this call's reservation=${reserved_usd:.4f}, counted input_tokens={input_tokens})")
+        return 0.0, False
+    return reserved_usd, True
+
+
+def reserve_gemini_call_budget(parts: list, model: str, api_key: str, max_output_tokens: int,
+                                budget: "PaidCallBudget | None") -> tuple[float, bool]:
+    """
+    Gemini's exact counterpart to reserve_claude_call_budget -- same
+    fail-closed contract, same (reserved_usd, ok) return shape -- using
+    Gemini's :countTokens endpoint (free, non-billed) on the exact
+    `parts` that would be sent to :generateContent.
+    """
+    if budget is None:
+        return 0.0, True
+    import httpx
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:countTokens?key={api_key}"
+        with httpx.Client(timeout=30) as http_client:
+            resp = http_client.post(url, json={"contents": [{"parts": parts}]})
+        if not resp.is_success:
+            raise RuntimeError(f"countTokens HTTP {resp.status_code}: {resp.text[:200]}")
+        input_tokens = resp.json()["totalTokens"]
+    except Exception as e:
+        print(f"[count_tokens] Gemini input count failed — failing closed, no request sent: {e}")
+        return 0.0, False
+    reserved_usd = actual_gemini_call_cost_usd(input_tokens, max_output_tokens)
+    if not budget.try_reserve(reserved_usd):
+        print(f"[count_tokens] budget exhausted (remaining=${budget.remaining_usd():.4f}, "
+              f"this call's reservation=${reserved_usd:.4f}, counted input_tokens={input_tokens})")
+        return 0.0, False
+    return reserved_usd, True
 
 
 # ── Data types (dicts — no dataclasses so JSON-serializable naturally) ────────
@@ -4223,15 +4291,12 @@ Each issue object may ALSO include "measure_end" (int) and "time_end" ("M:SS") w
         try:
             text = ""
             for gen_config in _configs_for(model):
-                _reserved_usd = 0.0
-                if budget is not None:
-                    _reserved_usd = estimate_gemini_call_cost_usd(
-                        max_output_tokens=gen_config.get("maxOutputTokens", 40000))
-                    if not budget.try_reserve(_reserved_usd):
-                        print(f"[evaluate_with_gemini] budget exhausted (remaining="
-                              f"${budget.remaining_usd():.4f}) — not sending the request")
-                        last_error = "paid-call budget exhausted before the Gemini analysis call"
-                        continue  # try next config, which may already be cheaper -- same gate applies there too
+                _reserved_usd, _budget_ok = reserve_gemini_call_budget(
+                    parts, model, api_key,
+                    max_output_tokens=gen_config.get("maxOutputTokens", 40000), budget=budget)
+                if not _budget_ok:
+                    last_error = "paid-call budget exhausted or uncountable before the Gemini analysis call"
+                    continue  # try next config/model -- same gate applies there too
                 resp = _post_gemini(model, gen_config)
                 if not resp.is_success:
                     last_status = resp.status_code
@@ -5492,19 +5557,19 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
     exception, {"key_signature": None, ..., "measures": [], "error": ...}.
     """
     import anthropic as ac
-    _reserved_usd = 0.0
-    if budget is not None:
-        _num_images = sum(1 for p in vision_parts if p.get("type") == "image")
-        _reserved_usd = estimate_claude_call_cost_usd(
-            num_images=_num_images, prompt_chars=len(prompt), max_output_tokens=64000)
-        if not budget.try_reserve(_reserved_usd):
-            print(f"[_call_claude_score_batch] budget exhausted (remaining="
-                  f"${budget.remaining_usd():.4f}, this call's worst case="
-                  f"${_reserved_usd:.4f}) — not sending the request")
-            return {"key_signature": None, "time_signature": None, "tempo_marking": None,
-                    "measures": [], "error": "paid-call budget exhausted before this score read"}
     try:
         client = ac.Anthropic(api_key=anthropic_api_key)
+    except Exception as e:
+        print(f"[read_score_notes_claude] error: {e}")
+        return {"key_signature": None, "time_signature": None, "tempo_marking": None,
+                "measures": [], "error": f"{type(e).__name__}: {e}"}
+    _messages = [{"role": "user", "content": [*vision_parts, {"type": "text", "text": prompt}]}]
+    _reserved_usd, _budget_ok = reserve_claude_call_budget(
+        client, "claude-sonnet-5", _messages, max_output_tokens=64000, budget=budget)
+    if not _budget_ok:
+        return {"key_signature": None, "time_signature": None, "tempo_marking": None,
+                "measures": [], "error": "paid-call budget exhausted or uncountable before this score read"}
+    try:
         # MUST stream. A full score is one JSON object per NOTE, so a couple of
         # pages easily exceeded the old max_tokens=8192 and got cut off
         # mid-object, which failed the whole parse and silently dropped every
@@ -5527,7 +5592,7 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
             # prompt's explicit instructions (see MEASURE NUMBERING below),
             # not an API knob. temperature=0 is still disallowed here, just no
             # longer expressible.
-            messages=[{"role": "user", "content": [*vision_parts, {"type": "text", "text": prompt}]}],
+            messages=_messages,
         ) as stream:
             msg = stream.get_final_message()
         usage = getattr(msg, "usage", None)
@@ -7476,18 +7541,23 @@ Return JSON only (no markdown):
 
 If matched_candidate is not null, "notes" may be empty — the matched candidate's own notes will be used."""
 
-    _reserved_usd = 0.0
-    if budget is not None:
-        _reserved_usd = estimate_claude_call_cost_usd(
-            num_images=1, prompt_chars=len(prompt), max_output_tokens=2000)
-        if not budget.try_reserve(_reserved_usd):
-            print(f"[resolve_measure_disagreement] budget exhausted (remaining="
-                  f"${budget.remaining_usd():.4f}) — not sending the request")
-            return {"notes": [], "unresolved": True,
-                    "issues": ["paid-call budget exhausted before this resolution call"]}
-
     try:
         client = ac.Anthropic(api_key=anthropic_api_key)
+    except Exception as e:
+        print(f"[resolve_measure_disagreement] failed: {e}")
+        return {**candidates[0], "unresolved": True,
+                "issues": [f"resolution call failed: {e}"]}
+    _messages = [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+        {"type": "text", "text": prompt},
+    ]}]
+    _reserved_usd, _budget_ok = reserve_claude_call_budget(
+        client, "claude-sonnet-5", _messages, max_output_tokens=2000, budget=budget)
+    if not _budget_ok:
+        return {"notes": [], "unresolved": True,
+                "issues": ["paid-call budget exhausted or uncountable before this resolution call"]}
+
+    try:
         with client.messages.stream(
             model="claude-sonnet-5",
             max_tokens=2000,
@@ -7495,10 +7565,7 @@ If matched_candidate is not null, "notes" may be empty — the matched candidate
             # temperature/top_p/top_k with a 400 (see _call_claude_score_batch
             # for the full history of why this measure-resolution call, like
             # the primary score-read call, wants deterministic output).
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
-                {"type": "text", "text": prompt},
-            ]}],
+            messages=_messages,
         ) as stream:
             msg = stream.get_final_message()
         usage = getattr(msg, "usage", None)
@@ -10147,21 +10214,19 @@ Keep all specifics: note names, beats, cents, hand, direction. Concise means few
 Return JSON only (no markdown):
 {{"coaching": [{{"i": <index>, "title": "<4-8 word title naming the exact issue>", "body": "<2 sentences, 40 words max: what went wrong specifically, then the fix>"}}]}}"""
     _coach_reserved_usd = 0.0
-    _coach_budget_ok = True
-    if budget is not None:
-        _coach_reserved_usd = estimate_claude_call_cost_usd(
-            num_images=0, prompt_chars=len(coach_prompt), max_output_tokens=16000)
-        _coach_budget_ok = budget.try_reserve(_coach_reserved_usd)
-        if not _coach_budget_ok:
-            print(f"[compare_and_coach_claude] budget exhausted (remaining="
-                  f"${budget.remaining_usd():.4f}) — using templates instead of the coaching call")
+    _coach_budget_ok = False
     try:
+        _coach_client = ac.Anthropic(api_key=anthropic_api_key)
+        _coach_messages = [{"role": "user", "content": coach_prompt}]
+        _coach_reserved_usd, _coach_budget_ok = reserve_claude_call_budget(
+            _coach_client, CLAUDE_MODEL, _coach_messages, max_output_tokens=16000, budget=budget)
         if not _coach_budget_ok:
+            print("[compare_and_coach_claude] budget exhausted or uncountable "
+                  "— using templates instead of the coaching call")
             raise RuntimeError("paid-call budget exhausted before the coaching call")
-        client = ac.Anthropic(api_key=anthropic_api_key)
-        msg    = client.messages.create(
+        msg = _coach_client.messages.create(
             model=CLAUDE_MODEL, max_tokens=16000,
-            messages=[{"role": "user", "content": coach_prompt}],
+            messages=_coach_messages,
         )
         usage = getattr(msg, "usage", None)
         if usage is not None:

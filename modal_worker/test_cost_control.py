@@ -1,35 +1,44 @@
 #!/usr/bin/env python3
 """
-Zero-cost verification for the P0 cost-control fix (2026-11-26).
+Zero-cost verification for the P0 cost-control fix (2026-11-26) and its
+same-day hardening pass (real token counting instead of padded estimates,
+$0.25 as the enforced owner-test budget instead of the $3.50 default).
 
 Reproduces the real incident's shape -- a batch of pending
 resolve_measure_disagreement calls, each a real Claude call in production --
-without ever making a network call: resolve_measure_disagreement's and
-_call_claude_score_batch's budget gate runs BEFORE `anthropic.Anthropic` is
-even constructed, so the exhausted-budget path needs no mock at all, and the
-within-budget path uses a fake Anthropic client with a canned, fixed usage
-response so the real reserve -> call -> settle cycle is exercised exactly,
-with a known, deterministic actual cost.
+without ever making a network call, paid OR free: every reservation call
+site now counts tokens via each provider's own count_tokens/:countTokens
+endpoint BEFORE the real generation request, so this file fakes those
+counting endpoints too (not just the generation ones) and asserts on call
+counts to prove no network call of either kind escapes the budget gate.
 
 Run: python3 modal_worker/test_cost_control.py
 """
 import sys, os, types, json, re, threading
+import json as json_module  # alias for use inside fake methods whose own kwarg is named `json`
 from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 for _n in ["modal", "torch", "torchcrepe", "librosa", "soundfile", "music21",
-           "requests", "scipy", "scipy.signal", "pretty_midi", "mido", "httpx"]:
+           "requests", "scipy", "scipy.signal", "pretty_midi", "mido"]:
     sys.modules.setdefault(_n, MagicMock())
 import numpy as np                                     # noqa: E402
 sys.modules["numpy"] = np
 
-# Fake Anthropic client: supports both .messages.create (compare_and_coach_claude's
-# coaching call) and .messages.stream (the score-batch / resolution calls), each
-# returning a fixed, known usage so settle() is checked against an exact number,
-# not just "some positive amount". A call counter proves the budget gate actually
-# stops dispatch, not merely cost accounting after the fact.
-CALL_COUNT = {"create": 0, "stream": 0}
+# Fake Anthropic client: supports .messages.count_tokens (the new real-count
+# reservation path), .messages.create (compare_and_coach_claude's coaching
+# call) and .messages.stream (the score-batch / resolution calls). Counting
+# and generation are tracked separately so a test can assert "a count
+# happened but the real call did not" -- exactly the fail-closed and
+# budget-exhausted paths this file exists to verify.
+CALL_COUNT = {"create": 0, "stream": 0, "count_tokens": 0}
 STREAM_USAGE = {"input_tokens": 1000, "output_tokens": 500}  # fixed per fake call
+COUNT_TOKENS_CONFIG = {"input_tokens": 1200, "should_fail": False}
+
+
+class _FakeTokenCount:
+    def __init__(self, input_tokens):
+        self.input_tokens = input_tokens
 
 
 class _FakeUsage:
@@ -67,6 +76,12 @@ class _FakeStream:
 
 
 class _FakeMessages:
+    def count_tokens(self, **kw):
+        CALL_COUNT["count_tokens"] += 1
+        if COUNT_TOKENS_CONFIG["should_fail"]:
+            raise RuntimeError("simulated count_tokens failure")
+        return _FakeTokenCount(COUNT_TOKENS_CONFIG["input_tokens"])
+
     def create(self, **kw):
         CALL_COUNT["create"] += 1
         prompt = kw["messages"][0]["content"]
@@ -97,6 +112,59 @@ class _FakeAnthropic:
 
 _anth = types.ModuleType("anthropic"); _anth.Anthropic = _FakeAnthropic
 sys.modules["anthropic"] = _anth
+
+# Fake httpx: evaluate_with_gemini's reservation now hits Gemini's real
+# :countTokens endpoint, and generation hits :generateContent -- both go
+# through httpx.Client(...).post(url, json=...), distinguished by URL.
+GEMINI_CALL_COUNT = {"count_tokens": 0, "generate": 0}
+GEMINI_COUNT_CONFIG = {"total_tokens": 9000, "should_fail": False}
+
+
+class _FakeHttpxResponse:
+    def __init__(self, status_code, json_data, text=""):
+        self.status_code = status_code
+        self._json = json_data
+        self.text = text
+        self.is_success = 200 <= status_code < 300
+        self.headers = {}
+
+    def json(self):
+        return self._json
+
+
+class _FakeHttpxClient:
+    def __init__(self, **kw):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def post(self, url, json=None, **kw):
+        if ":countTokens" in url:
+            GEMINI_CALL_COUNT["count_tokens"] += 1
+            if GEMINI_COUNT_CONFIG["should_fail"]:
+                return _FakeHttpxResponse(500, {}, text="simulated countTokens failure")
+            return _FakeHttpxResponse(200, {"totalTokens": GEMINI_COUNT_CONFIG["total_tokens"]})
+        if ":generateContent" in url:
+            GEMINI_CALL_COUNT["generate"] += 1
+            payload = json_module.dumps({
+                "overall": "fine", "posture_issues": [], "technique_issues": [],
+                "intonation_issues": [], "rhythm_issues": [], "wrong_notes_cracks": [],
+                "dynamics_issues": [], "tone_issues": [],
+            })
+            return _FakeHttpxResponse(200, {
+                "candidates": [{"content": {"parts": [{"text": payload}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": GEMINI_COUNT_CONFIG["total_tokens"],
+                                   "candidatesTokenCount": 300},
+            })
+        raise RuntimeError(f"unexpected URL in fake httpx: {url}")
+
+
+_httpx_mod = types.ModuleType("httpx"); _httpx_mod.Client = _FakeHttpxClient
+sys.modules["httpx"] = _httpx_mod
 
 import importlib.util                                  # noqa: E402
 _spec = importlib.util.spec_from_file_location(
@@ -174,6 +242,26 @@ check("the refusal names budget exhaustion, not a generic failure", "mentions 'b
 check("no network call was made for the refused request", "stream calls=0",
       CALL_COUNT["stream"] == 0, f"got {CALL_COUNT['stream']}")
 
+# ── 3b. Fail-closed: if the input itself can't be counted, no request is ──
+# sent either, well-funded budget notwithstanding (hardening pass, same day).
+CALL_COUNT["stream"] = 0
+CALL_COUNT["count_tokens"] = 0
+COUNT_TOKENS_CONFIG["should_fail"] = True
+well_funded_but_uncountable = w.PaidCallBudget(10.00)
+res_uncountable = w.resolve_measure_disagreement(
+    b"fake-crop-bytes", [{"notes": [{"pitch": "C4", "beat": 1.0, "duration_beats": 1.0}]}],
+    "clarinet", "4/4", "fake-key", budget=well_funded_but_uncountable)
+COUNT_TOKENS_CONFIG["should_fail"] = False
+check("a well-funded budget still fails closed when input tokens can't be counted",
+      "unresolved=True", res_uncountable.get("unresolved") is True, f"got {res_uncountable}")
+check("no network call was made when counting itself failed", "stream calls=0",
+      CALL_COUNT["stream"] == 0, f"got {CALL_COUNT['stream']}")
+check("counting was attempted even though it failed (not skipped)", "count_tokens calls=1",
+      CALL_COUNT["count_tokens"] == 1, f"got {CALL_COUNT['count_tokens']}")
+check("an abundant budget was never touched by the failed-count call", "remaining=10.00",
+      abs(well_funded_but_uncountable.remaining_usd() - 10.00) < 1e-9,
+      f"got {well_funded_but_uncountable.remaining_usd()}")
+
 # ── 4. resolve_measure_disagreement: a well-funded budget proceeds and settles exactly ──
 CALL_COUNT["stream"] = 0
 funded = w.PaidCallBudget(1.00)
@@ -193,7 +281,11 @@ check("a successful resolution is not marked unresolved", "unresolved falsy",
 # ── 5. Reproduce the real incident's shape: a batch of pending resolutions, ──
 # budget sized to afford only some of them -- requirement 1, 2, 5.
 CALL_COUNT["stream"] = 0
-per_call_reserve = w.estimate_claude_call_cost_usd(num_images=1, prompt_chars=200, max_output_tokens=2000)
+CALL_COUNT["count_tokens"] = 0
+# Reservation now uses the REAL counted input (the fake client's configured
+# COUNT_TOKENS_CONFIG) plus the call's own max_tokens=2000 ceiling -- the
+# exact arithmetic reserve_claude_call_budget performs.
+per_call_reserve = w.actual_claude_call_cost_usd(COUNT_TOKENS_CONFIG["input_tokens"], 2000)
 N_PENDING = 25  # the real incident's count
 AFFORD = 6      # budget sized for exactly this many reservations
 batch_budget = w.PaidCallBudget(per_call_reserve * AFFORD)
@@ -297,7 +389,8 @@ check("degraded flags use template titles, not a fabricated coached title",
 # ── 7. Same scenario, fully funded: confirms the fix doesn't silently ──
 # degrade NORMAL cached/well-funded analyses -- requirement 6.
 CALL_COUNT["create"] = 0
-funded_coach_budget = w.PaidCallBudget(3.50)  # the real default
+funded_coach_budget = w.PaidCallBudget(10.00)  # generously funded for this one isolated call --
+                                                # NOT the real $0.25 default, checked separately below
 flags_normal = w.compare_and_coach_claude(
     score=sc, aligned=aligned, alignment_ranges=ranges, tempo={"bpm": 120},
     piece_title="Diag", composer="X", instrument="clarinet",
@@ -316,6 +409,87 @@ check("compare_and_coach_claude with budget=None (no tracking) behaves exactly a
           gemini_assessment=dict(EMPTY_GEMINI), anthropic_api_key="fake-key",
           beats_per_measure=BPM_M, start_measure=START, end_measure=END,
           dtw_verified=True)) == len(flags_degraded), "")
+
+# ── 8. evaluate_with_gemini: real counting (Task 1) -- fit and exhausted cases ──
+GEMINI_CALL_COUNT["count_tokens"] = 0
+GEMINI_CALL_COUNT["generate"] = 0
+gemini_funded = w.PaidCallBudget(10.00)
+gemini_result = w.evaluate_with_gemini(
+    "fake://video", "video/mp4", "clarinet", "Diag", "X", 1, 12, "fake-gemini-key",
+    budget=gemini_funded)
+check("a funded Gemini call counts tokens before generating", "count_tokens calls>=1",
+      GEMINI_CALL_COUNT["count_tokens"] >= 1, f"got {GEMINI_CALL_COUNT['count_tokens']}")
+check("a funded Gemini call actually generates", "generate calls=1",
+      GEMINI_CALL_COUNT["generate"] == 1, f"got {GEMINI_CALL_COUNT['generate']}")
+expected_gemini_actual = w.actual_gemini_call_cost_usd(GEMINI_COUNT_CONFIG["total_tokens"], 300)
+check("Gemini spend settles to the real usageMetadata, not the counted estimate",
+      f"spent≈{expected_gemini_actual:.6f}", abs(gemini_funded.spent_usd() - expected_gemini_actual) < 1e-9,
+      f"got {gemini_funded.spent_usd()}")
+check("evaluate_with_gemini still returns the normal assessment shape", "has 'overall'",
+      "overall" in gemini_result, str(gemini_result)[:200])
+
+# ── 9. evaluate_with_gemini: fail-closed when Gemini's countTokens itself fails ──
+GEMINI_CALL_COUNT["count_tokens"] = 0
+GEMINI_CALL_COUNT["generate"] = 0
+GEMINI_COUNT_CONFIG["should_fail"] = True
+gemini_uncountable_budget = w.PaidCallBudget(10.00)
+try:
+    w.evaluate_with_gemini(
+        "fake://video", "video/mp4", "clarinet", "Diag", "X", 1, 12, "fake-gemini-key",
+        budget=gemini_uncountable_budget)
+    gemini_raised = False
+except RuntimeError:
+    gemini_raised = True
+GEMINI_COUNT_CONFIG["should_fail"] = False
+check("evaluate_with_gemini fails closed (raises, preserving the existing "
+      "incomplete-analysis path) when input tokens can't be counted",
+      "raises RuntimeError", gemini_raised, "")
+check("no Gemini generation call was made once counting failed", "generate calls=0",
+      GEMINI_CALL_COUNT["generate"] == 0, f"got {GEMINI_CALL_COUNT['generate']}")
+check("a well-funded budget is untouched by a failed count (nothing reserved)",
+      "remaining=10.00", abs(gemini_uncountable_budget.remaining_usd() - 10.00) < 1e-9,
+      f"got {gemini_uncountable_budget.remaining_usd()}")
+
+# ── 10. The real question this hardening pass exists to answer: does the ──
+# mandatory initial round fit inside the enforced $0.25 owner-test budget,
+# using REALISTIC counted-input figures and the pipeline's REAL, unchanged
+# max_tokens ceilings? Not changing those ceilings or the budget to force a
+# fit -- reporting what actually happens.
+JOB_BUDGET_USD = w.MEDIANT_MAX_ANALYSIS_SPEND_USD
+check("the enforced default is the approved $0.25 owner-test figure, not the old $3.50",
+      "0.25", abs(JOB_BUDGET_USD - 0.25) < 1e-9, f"got {JOB_BUDGET_USD}")
+
+# Uncached path: 3 parallel _call_claude_score_batch reads, each max_tokens=64000.
+# Realistic counted input for one photographed score page + prompt, per this
+# session's own real production log (see the P0 hotfix deployment round):
+# ~12,145 input tokens for an actual score-batch call.
+REALISTIC_SCORE_BATCH_INPUT_TOKENS = 12_145
+one_score_batch_reservation = w.actual_claude_call_cost_usd(REALISTIC_SCORE_BATCH_INPUT_TOKENS, 64_000)
+uncached_budget = w.PaidCallBudget(JOB_BUDGET_USD)
+fits_one_score_read = uncached_budget.try_reserve(one_score_batch_reservation)
+check(f"ONE realistic score-batch reservation (${one_score_batch_reservation:.4f}, "
+      f"input={REALISTIC_SCORE_BATCH_INPUT_TOKENS} real tokens + max_tokens=64000 output) "
+      f"against the ${JOB_BUDGET_USD:.2f} job budget",
+      "does NOT fit", not fits_one_score_read,
+      f"reservation=${one_score_batch_reservation:.4f} > budget=${JOB_BUDGET_USD:.2f}" if not fits_one_score_read
+      else "unexpectedly fit")
+
+# Cached path: score reading is skipped entirely (cached_score_notes used
+# directly) -- only 1 Gemini call (max_tokens=40000) + 1 coaching call
+# (max_tokens=16000) are paid. Realistic counted inputs from the same real
+# production log: Gemini ~8,358 tokens (video+text), coaching ~1,946 tokens.
+REALISTIC_GEMINI_INPUT_TOKENS = 8_358
+REALISTIC_COACHING_INPUT_TOKENS = 1_946
+gemini_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 40_000)
+coaching_reservation = w.actual_claude_call_cost_usd(REALISTIC_COACHING_INPUT_TOKENS, 16_000)
+cached_budget = w.PaidCallBudget(JOB_BUDGET_USD)
+fits_gemini = cached_budget.try_reserve(gemini_reservation)
+fits_coaching = cached_budget.try_reserve(coaching_reservation) if fits_gemini else False
+check(f"cached-score path: Gemini (${gemini_reservation:.4f}) + coaching (${coaching_reservation:.4f}) "
+      f"= ${gemini_reservation + coaching_reservation:.4f} against the ${JOB_BUDGET_USD:.2f} job budget",
+      "does NOT both fit", not (fits_gemini and fits_coaching),
+      f"gemini_fits={fits_gemini} coaching_fits={fits_coaching} "
+      f"total=${gemini_reservation + coaching_reservation:.4f}")
 
 # ── report ──
 width = max(len(r[0]) for r in ROWS) + 2

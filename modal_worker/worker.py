@@ -10500,6 +10500,54 @@ def _find_alignment_anomalies(
     return sorted(m for m, d in durs.items() if d > threshold)
 
 
+# Below this fraction of playable measures having ANY independent alignment
+# data, no location in the window is trustworthy -- there are too few (or no)
+# well-aligned neighbours for _find_alignment_anomalies's own outlier check to
+# compare against, which is exactly why that check stays silent on a
+# catastrophic case like "1 of 24 measures covered": with only one data
+# point, nothing is a statistical outlier relative to anything. This is a
+# different question -- not "is this one measure's span implausible" but "is
+# there enough independent data in this window to trust ANY span in it" --
+# and needs its own check rather than a lower threshold on the same one.
+_MIN_COVERAGE_RATIO = 0.5
+
+
+def _find_coverage_gaps(
+    score: dict, alignment_ranges: list[dict],
+    start_measure: int | None, end_measure: int | None,
+) -> list[int]:
+    """
+    Every playable measure in [start_measure, end_measure] when too few of
+    them have any independent alignment data at all to trust a location
+    anywhere in the window -- as opposed to _find_alignment_anomalies, which
+    flags ONE measure's span as implausible relative to good neighbours.
+
+    Denominator is measures with at least one PITCHED note in the window,
+    not every measure in it: alignment_ranges only ever contains measures
+    DTW matched a pitch to (rests have none), so counting rest-only measures
+    against coverage would make a genuinely well-aligned take with real
+    rests look artificially sparse. Declines (returns []) with fewer than 4
+    playable measures in the window -- a ratio computed over 1-3 measures
+    isn't a meaningful signal either way.
+    """
+    if start_measure is None or end_measure is None or end_measure < start_measure:
+        return []
+    playable = {
+        int(m["number"]) for m in score.get("measures", [])
+        if isinstance(m.get("number"), int) and start_measure <= m["number"] <= end_measure
+        and any(n.get("pitch") for n in m.get("notes", []))
+    }
+    if len(playable) < 4:
+        return []
+    covered = {
+        int(r["measure"]) for r in (alignment_ranges or [])
+        if r.get("measure") is not None and start_measure <= r["measure"] <= end_measure
+    } & playable
+    if len(covered) / len(playable) >= _MIN_COVERAGE_RATIO:
+        return []
+    return sorted(playable)
+
+
 def assess_quality(
     score: dict, events: list[dict], aligned: list[dict],
     alignment_ranges: list[dict],
@@ -10507,6 +10555,7 @@ def assess_quality(
     has_repeats: bool = False, first_repeat_measure: int | None = None,
     listening_pages_read: int | None = None,
     tempo_bpm: float | None = None, beats_per_measure: int | None = None,
+    start_measure: int | None = None, end_measure: int | None = None,
 ) -> dict:
     """
     Trust plus an explicit statement of what was NOT analysed.
@@ -10534,23 +10583,48 @@ def assess_quality(
     # reports honestly that specific measures' localization is unreliable,
     # since audioAlignment is sent to the student-facing coaching chat
     # (ask-coach) exactly as produced here.
-    unreliable_measures = _find_alignment_anomalies(alignment_ranges, tempo_bpm, beats_per_measure)
-    if unreliable_measures:
-        where = f"measure {unreliable_measures[0]}" if len(unreliable_measures) == 1 else (
-            "measures " + ", ".join(str(m) for m in unreliable_measures))
+    anomalous_measures = _find_alignment_anomalies(alignment_ranges, tempo_bpm, beats_per_measure)
+    if anomalous_measures:
+        where = f"measure {anomalous_measures[0]}" if len(anomalous_measures) == 1 else (
+            "measures " + ", ".join(str(m) for m in anomalous_measures))
         reasons.append(
             f"The audio-to-score alignment produced an implausible duration for "
             f"{where} — performance localization there may be unreliable.")
 
+    # A different gap from the one above: not one measure's span looking
+    # implausible relative to good neighbours, but too little of the window
+    # having any independent alignment data for "good neighbours" to mean
+    # anything (e.g. 1 of 24 measures covered). _find_alignment_anomalies
+    # stays silent there -- a single data point is never a statistical
+    # outlier -- so this is computed separately and OR'd into the same
+    # unreliable-measures list rather than folded into that check's own
+    # threshold.
+    coverage_gap_measures = _find_coverage_gaps(score, alignment_ranges, start_measure, end_measure)
+    unreliable_measures = sorted(set(anomalous_measures) | set(coverage_gap_measures))
+    if coverage_gap_measures:
+        where = (f"measure {coverage_gap_measures[0]}" if len(coverage_gap_measures) == 1 else
+                 f"measures {coverage_gap_measures[0]}-{coverage_gap_measures[-1]}")
+        reasons.append(
+            f"The audio-to-score alignment independently confirmed too few measures in "
+            f"{where} to localize feedback there with confidence.")
+
     measures = sorted({int(r["measure"]) for r in (alignment_ranges or [])
                        if r.get("measure") is not None})
     caveats: list[str] = []
-    if unreliable_measures:
-        where = f"measure {unreliable_measures[0]}" if len(unreliable_measures) == 1 else (
-            "measures " + ", ".join(str(m) for m in unreliable_measures))
+    if anomalous_measures:
+        where = f"measure {anomalous_measures[0]}" if len(anomalous_measures) == 1 else (
+            "measures " + ", ".join(str(m) for m in anomalous_measures))
         caveats.append(
             f"Timing for {where} could not be reliably placed in the recording "
             f"(the aligned span was far longer than the rest of the piece). "
+            f"Measure-specific feedback there should be treated with caution; "
+            f"score-based practice suggestions are unaffected.")
+    if coverage_gap_measures:
+        where = (f"measure {coverage_gap_measures[0]}" if len(coverage_gap_measures) == 1 else
+                 f"measures {coverage_gap_measures[0]}-{coverage_gap_measures[-1]}")
+        caveats.append(
+            f"Too few measures in {where} could be independently confirmed against the "
+            f"recording (the audio-to-score alignment covered less than half of them). "
             f"Measure-specific feedback there should be treated with caution; "
             f"score-based practice suggestions are unaffected.")
     # `is not None`, NOT a truthiness test. pages_read is an int, so a plain
@@ -11551,6 +11625,7 @@ def run_full_analysis(payload: dict) -> None:
             first_repeat_measure=score.get("first_repeat_measure"),
             listening_pages_read=listening_pages_read,
             tempo_bpm=beats["tempo_bpm"], beats_per_measure=bpm_int,
+            start_measure=start_measure, end_measure=end_measure,
         )
         if ref_notes:
             quality["alignment_source"] = "reference_midi"

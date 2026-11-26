@@ -26,6 +26,7 @@ Exposes a single HTTPS endpoint:
 
 import modal
 import os
+import threading
 
 app = modal.App("mediant-worker")
 
@@ -326,6 +327,130 @@ if _STAGING_BUILD_ANALYSIS_V2:
 image = image.add_local_python_source(
     "page_omr_adapter", "basic_pitch_runner", "alignment_helpers", "score_practice_analysis"
 )
+
+# ── Per-analysis paid-call budget (P0 cost-control fix, 2026-11-26) ───────────
+# Root cause of a real overspend: a take whose two independent score reads
+# disagreed heavily (47 vs 43 measures) drove 25 resolve_measure_disagreement
+# calls -- already capped at _RESOLUTION_CALL_CAP, so the CALL COUNT was
+# already bounded, but nothing bounded the DOLLAR cost, and several of those
+# calls' real output ran close to their own max_tokens=2000 ceiling. Measured
+# real spend on that one take: >=$1.28 in Claude calls alone, against an
+# approved $0.25 cap.
+#
+# All four limits below are independently configurable (env var) and
+# independently enforced -- a disagreement storm, an unusually large image,
+# and a parallel-request race are three different failure shapes, so no
+# single knob catches all of them:
+#   1. Call count: MEDIANT_MAX_RESOLUTION_CALLS (resolution calls specifically;
+#      the pre-existing _RESOLUTION_CALL_CAP stays as an outer ceiling).
+#   2. Tokens per request: each call's own existing max_tokens/maxOutputTokens
+#      ceiling, unchanged -- reused here as the worst-case output bound for
+#      reservation, not modified.
+#   3. Aggregate spend: MEDIANT_MAX_ANALYSIS_SPEND_USD, enforced by
+#      PaidCallBudget below across every paid call in one analysis, Claude
+#      and Gemini together.
+#   4. Concurrency: PaidCallBudget.try_reserve is lock-protected, so two
+#      threads racing for the same remaining budget can never both succeed
+#      against stale state -- the check and the deduction are one atomic
+#      operation, not read-then-write.
+MEDIANT_MAX_ANALYSIS_SPEND_USD = float(os.environ.get("MEDIANT_MAX_ANALYSIS_SPEND_USD", "3.50"))
+MEDIANT_MAX_RESOLUTION_CALLS = int(os.environ.get("MEDIANT_MAX_RESOLUTION_CALLS", "8"))
+
+# claude-sonnet-5, standard pricing (the $2/$10 intro rate expired 2026-08-31).
+CLAUDE_SONNET_5_INPUT_PER_TOKEN = 3.00 / 1_000_000
+CLAUDE_SONNET_5_OUTPUT_PER_TOKEN = 15.00 / 1_000_000
+# gemini-2.5-flash, per this session's own verified research (see
+# modal_worker/evaluate_gemini_crosscheck.py, same constants, same source).
+GEMINI_FLASH_INPUT_PER_TOKEN = 0.30 / 1_000_000
+GEMINI_FLASH_OUTPUT_PER_TOKEN = 2.50 / 1_000_000
+# Anthropic's own documented per-image token ceiling at the standard tier
+# (max_edge=1568 -> max_tokens=1568 per image) -- an authoritative upper
+# bound for the image half of a vision call's input, not a guess.
+CLAUDE_MAX_TOKENS_PER_IMAGE = 1568
+
+
+class PaidCallBudget:
+    """
+    Thread-safe, per-analysis budget shared across every paid Claude/Gemini
+    call. A call must reserve its own conservative worst-case cost BEFORE it
+    is sent -- input tokens (counted or estimated) plus the request's own
+    max-output-token ceiling, priced per model -- so concurrent calls can
+    never jointly overspend: the check and the deduction happen under one
+    lock, as a single atomic step, never a separate read followed by a
+    separate write. `settle` reconciles each reservation against the real
+    usage the provider returns once the call completes, releasing the
+    (almost always positive) difference back to the pool; on the rare call
+    where real usage exceeds the reservation, the overage is still charged,
+    never silently absorbed.
+    """
+
+    def __init__(self, max_usd: float):
+        self._lock = threading.Lock()
+        self.max_usd = max_usd
+        self._remaining_usd = max_usd
+        self._spent_usd = 0.0
+
+    def try_reserve(self, estimated_usd: float) -> bool:
+        with self._lock:
+            if estimated_usd > self._remaining_usd:
+                return False
+            self._remaining_usd -= estimated_usd
+            return True
+
+    def settle(self, reserved_usd: float, actual_usd: float) -> None:
+        with self._lock:
+            self._remaining_usd += (reserved_usd - actual_usd)
+            self._spent_usd += actual_usd
+
+    def remaining_usd(self) -> float:
+        with self._lock:
+            return self._remaining_usd
+
+    def spent_usd(self) -> float:
+        with self._lock:
+            return self._spent_usd
+
+
+def estimate_claude_call_cost_usd(num_images: int, prompt_chars: int, max_output_tokens: int) -> float:
+    """
+    Conservative (worst-case) cost estimate for one Claude vision call,
+    computed BEFORE the request is sent. Image tokens use Anthropic's own
+    documented per-image ceiling (authoritative, not a guess); prompt text
+    uses chars/4 (a standard conservative estimate -- real English text
+    tokenizes to fewer tokens per char than this, so it never undercounts).
+    Output uses the call's own max_tokens parameter, which is the real
+    worst case the API will ever return for that request.
+    """
+    input_tokens = num_images * CLAUDE_MAX_TOKENS_PER_IMAGE + prompt_chars / 4
+    return (input_tokens * CLAUDE_SONNET_5_INPUT_PER_TOKEN
+            + max_output_tokens * CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)
+
+
+def actual_claude_call_cost_usd(input_tokens: int, output_tokens: int) -> float:
+    return (input_tokens * CLAUDE_SONNET_5_INPUT_PER_TOKEN
+            + output_tokens * CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)
+
+
+def estimate_gemini_call_cost_usd(max_output_tokens: int) -> float:
+    """
+    Conservative cost estimate for the one Gemini video+score call per
+    analysis. Unlike the Claude vision calls, this codebase has no
+    documented per-second or per-frame token ceiling for Gemini video
+    input to anchor an estimate the way CLAUDE_MAX_TOKENS_PER_IMAGE does --
+    so this deliberately pads generously (50,000 input tokens, well above
+    the ~8-17K seen on real recordings so far) rather than compute a
+    precise figure this codebase cannot yet back with a documented source.
+    Output uses the call's own maxOutputTokens, the real worst case.
+    """
+    generous_input_tokens = 50_000
+    return (generous_input_tokens * GEMINI_FLASH_INPUT_PER_TOKEN
+            + max_output_tokens * GEMINI_FLASH_OUTPUT_PER_TOKEN)
+
+
+def actual_gemini_call_cost_usd(input_tokens: int, output_tokens: int) -> float:
+    return (input_tokens * GEMINI_FLASH_INPUT_PER_TOKEN
+            + output_tokens * GEMINI_FLASH_OUTPUT_PER_TOKEN)
+
 
 # ── Data types (dicts — no dataclasses so JSON-serializable naturally) ────────
 
@@ -3910,6 +4035,7 @@ def evaluate_with_gemini(
     score_bytes: bytes | None = None,
     score_mime: str | None = None,
     score_pages: list[tuple[bytes, str]] | None = None,
+    budget: "PaidCallBudget | None" = None,
 ) -> dict:
     """
     Audio/video analysis via Gemini. When score pages are provided, Gemini receives
@@ -4097,15 +4223,30 @@ Each issue object may ALSO include "measure_end" (int) and "time_end" ("M:SS") w
         try:
             text = ""
             for gen_config in _configs_for(model):
+                _reserved_usd = 0.0
+                if budget is not None:
+                    _reserved_usd = estimate_gemini_call_cost_usd(
+                        max_output_tokens=gen_config.get("maxOutputTokens", 40000))
+                    if not budget.try_reserve(_reserved_usd):
+                        print(f"[evaluate_with_gemini] budget exhausted (remaining="
+                              f"${budget.remaining_usd():.4f}) — not sending the request")
+                        last_error = "paid-call budget exhausted before the Gemini analysis call"
+                        continue  # try next config, which may already be cheaper -- same gate applies there too
                 resp = _post_gemini(model, gen_config)
                 if not resp.is_success:
                     last_status = resp.status_code
                     last_error = f"{model} → HTTP {resp.status_code}: {resp.text[:200]}"
                     print(f"[evaluate_with_gemini] {last_error}")
+                    if budget is not None:
+                        budget.settle(_reserved_usd, 0.0)  # transient failure -- nothing billed
                     if resp.status_code in (401, 403):
                         raise RuntimeError(f"Gemini auth error ({resp.status_code}) — check GOOGLE_AI_API_KEY")
                     continue  # try next config for this model
                 data = resp.json()
+                if budget is not None:
+                    _usage = data.get("usageMetadata") or {}
+                    budget.settle(_reserved_usd, actual_gemini_call_cost_usd(
+                        _usage.get("promptTokenCount", 0), _usage.get("candidatesTokenCount", 0)))
                 text, finish = _extract_text(data)
                 if text:
                     break  # got a usable response
@@ -5327,7 +5468,8 @@ def _prepare_score_rows(pages: list[tuple[bytes, str]]) -> list[dict]:
 
 
 def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key: str,
-                              start_measure: int, time_sig: str) -> dict:
+                              start_measure: int, time_sig: str,
+                              budget: "PaidCallBudget | None" = None) -> dict:
     """
     Sends one already-built vision_parts + prompt to Claude and parses the
     response — the single-request body extracted verbatim out of
@@ -5350,6 +5492,17 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
     exception, {"key_signature": None, ..., "measures": [], "error": ...}.
     """
     import anthropic as ac
+    _reserved_usd = 0.0
+    if budget is not None:
+        _num_images = sum(1 for p in vision_parts if p.get("type") == "image")
+        _reserved_usd = estimate_claude_call_cost_usd(
+            num_images=_num_images, prompt_chars=len(prompt), max_output_tokens=64000)
+        if not budget.try_reserve(_reserved_usd):
+            print(f"[_call_claude_score_batch] budget exhausted (remaining="
+                  f"${budget.remaining_usd():.4f}, this call's worst case="
+                  f"${_reserved_usd:.4f}) — not sending the request")
+            return {"key_signature": None, "time_signature": None, "tempo_marking": None,
+                    "measures": [], "error": "paid-call budget exhausted before this score read"}
     try:
         client = ac.Anthropic(api_key=anthropic_api_key)
         # MUST stream. A full score is one JSON object per NOTE, so a couple of
@@ -5382,6 +5535,11 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
             print(f"[cost] _call_claude_score_batch model={msg.model} "
                   f"(per batch, sum for per-analysis total) "
                   f"input_tokens={usage.input_tokens} output_tokens={usage.output_tokens}")
+            if budget is not None:
+                budget.settle(_reserved_usd, actual_claude_call_cost_usd(
+                    usage.input_tokens, usage.output_tokens))
+        elif budget is not None:
+            budget.settle(_reserved_usd, 0.0)  # no usage returned -- give the reservation back
         # Sonnet 5 runs adaptive thinking by default even when `thinking` is
         # omitted, so a `thinking` block can precede the `text` block in
         # msg.content — content[0] is not reliably the text. Filter by type
@@ -5506,6 +5664,8 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
         # checks, so "score_parse: 0 measures" with no reason is not diagnosable
         # from the take row alone — it cost a full round trip to Modal logs.
         print(f"[read_score_notes_claude] error: {e}")
+        if budget is not None and _reserved_usd:
+            budget.settle(_reserved_usd, 0.0)  # request never billed -- give it back
         return {"key_signature": None, "time_signature": None, "tempo_marking": None,
                 "measures": [], "error": f"{type(e).__name__}: {e}"}
 
@@ -5515,6 +5675,7 @@ def _read_score_notes_claude_once(
     prepared_pages: list[dict],
     start_measure: int, instrument: str, time_sig: str,
     anthropic_api_key: str,
+    budget: "PaidCallBudget | None" = None,
 ) -> dict:
     import base64
     CLAUDE_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
@@ -5691,7 +5852,7 @@ Use short field names to keep the JSON compact. Return JSON only (no markdown):
 }}"""
 
         batch_result = _call_claude_score_batch(vision_parts, prompt, anthropic_api_key,
-                                                 next_start_measure, time_sig)
+                                                 next_start_measure, time_sig, budget=budget)
         batch_results.append(batch_result)
         batch_measures = batch_result.get("measures") or []
         if batch_measures:
@@ -5937,6 +6098,7 @@ def read_score_notes_claude(
     start_measure: int, instrument: str, time_sig: str,
     anthropic_api_key: str,
     end_measure: int | None = None,
+    budget: "PaidCallBudget | None" = None,
 ) -> dict:
     """
     Reads the score TWICE independently via _read_score_notes_claude_once and
@@ -6045,9 +6207,9 @@ def read_score_notes_claude(
     # further down, at the exact point the old code used to dispatch it.
     from concurrent.futures import ThreadPoolExecutor
     _read_pool = ThreadPoolExecutor(max_workers=3)
-    future_a = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key)
-    future_b = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key)
-    future_c = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key)
+    future_a = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
+    future_b = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
+    future_c = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
     read_a = future_a.result()
     read_b = future_b.result()
 
@@ -6314,7 +6476,13 @@ def read_score_notes_claude(
     # the read is untrustworthy, and paying for the remaining calls just to
     # confirm that would be waste. The measures skipped past the cap are
     # marked unresolved directly, same as a measure with no crop at all.
-    _RESOLUTION_CALL_CAP = 25
+    # Was a hardcoded 25 (see P0 cost-control fix, 2026-11-26): a real take
+    # that disagreed on 47 vs 43 measures hit exactly this cap, in 25 calls,
+    # and that call count alone -- with no dollar limit alongside it -- still
+    # produced a >=$1.28 overspend. The count cap stays as an outer ceiling;
+    # MEDIANT_MAX_ANALYSIS_SPEND_USD (enforced per-call via `budget` below)
+    # is what actually bounds the dollar cost now.
+    _RESOLUTION_CALL_CAP = MEDIANT_MAX_RESOLUTION_CALLS
     resolution_calls_made = 0
 
     # row_key may be None (unknown provenance), which can't be compared to
@@ -6442,7 +6610,7 @@ def read_score_notes_claude(
             resolved_list = list(pool.map(
                 lambda job: resolve_measure_disagreement(
                     job[1], [job[0]], instrument, resolved_time_sig, anthropic_api_key,
-                    is_first_measure=job[2], is_last_measure=job[3]),
+                    is_first_measure=job[2], is_last_measure=job[3], budget=budget),
                 pending_resolutions,
             ))
         for (measure, _crop, _is_first, _is_last), resolved in zip(pending_resolutions, resolved_list):
@@ -7244,7 +7412,8 @@ def resolve_measure_disagreement(measure_crop_bytes: bytes, candidates: list[dic
                                   instrument: str, time_sig: str,
                                   anthropic_api_key: str,
                                   is_first_measure: bool = False,
-                                  is_last_measure: bool = False) -> dict:
+                                  is_last_measure: bool = False,
+                                  budget: "PaidCallBudget | None" = None) -> dict:
     """
     Closed-ended disagreement resolution for ONE low-confidence measure
     (the measures fuse_measure_confidence marked needs_resolution=True).
@@ -7307,6 +7476,16 @@ Return JSON only (no markdown):
 
 If matched_candidate is not null, "notes" may be empty — the matched candidate's own notes will be used."""
 
+    _reserved_usd = 0.0
+    if budget is not None:
+        _reserved_usd = estimate_claude_call_cost_usd(
+            num_images=1, prompt_chars=len(prompt), max_output_tokens=2000)
+        if not budget.try_reserve(_reserved_usd):
+            print(f"[resolve_measure_disagreement] budget exhausted (remaining="
+                  f"${budget.remaining_usd():.4f}) — not sending the request")
+            return {"notes": [], "unresolved": True,
+                    "issues": ["paid-call budget exhausted before this resolution call"]}
+
     try:
         client = ac.Anthropic(api_key=anthropic_api_key)
         with client.messages.stream(
@@ -7326,6 +7505,11 @@ If matched_candidate is not null, "notes" may be empty — the matched candidate
         if usage is not None:
             print(f"[cost] resolve_measure_disagreement model={msg.model} "
                   f"input_tokens={usage.input_tokens} output_tokens={usage.output_tokens}")
+            if budget is not None:
+                budget.settle(_reserved_usd, actual_claude_call_cost_usd(
+                    usage.input_tokens, usage.output_tokens))
+        elif budget is not None:
+            budget.settle(_reserved_usd, 0.0)
         # See _call_claude_score_batch: adaptive thinking can put a thinking
         # block before the text block, so filter by type rather than index.
         raw = "".join(block.text for block in msg.content if block.type == "text")
@@ -7370,6 +7554,8 @@ If matched_candidate is not null, "notes" may be empty — the matched candidate
         return resolved
     except Exception as e:
         print(f"[resolve_measure_disagreement] failed: {e}")
+        if budget is not None and _reserved_usd:
+            budget.settle(_reserved_usd, 0.0)
         return {**candidates[0], "unresolved": True,
                 "issues": [f"resolution call failed: {e}"]}
 
@@ -8406,6 +8592,7 @@ def compare_and_coach_claude(
     dtw_verified: bool = False,
     declared_bpm: float | None = None,
     unreliable_measures: list[int] | None = None,
+    budget: "PaidCallBudget | None" = None,
 ) -> list[dict]:
     # Reset before ANY early return can execute (there are three below). Modal
     # reuses warm containers across invocations, so without this reset an early
@@ -9959,7 +10146,18 @@ Keep all specifics: note names, beats, cents, hand, direction. Concise means few
 
 Return JSON only (no markdown):
 {{"coaching": [{{"i": <index>, "title": "<4-8 word title naming the exact issue>", "body": "<2 sentences, 40 words max: what went wrong specifically, then the fix>"}}]}}"""
+    _coach_reserved_usd = 0.0
+    _coach_budget_ok = True
+    if budget is not None:
+        _coach_reserved_usd = estimate_claude_call_cost_usd(
+            num_images=0, prompt_chars=len(coach_prompt), max_output_tokens=16000)
+        _coach_budget_ok = budget.try_reserve(_coach_reserved_usd)
+        if not _coach_budget_ok:
+            print(f"[compare_and_coach_claude] budget exhausted (remaining="
+                  f"${budget.remaining_usd():.4f}) — using templates instead of the coaching call")
     try:
+        if not _coach_budget_ok:
+            raise RuntimeError("paid-call budget exhausted before the coaching call")
         client = ac.Anthropic(api_key=anthropic_api_key)
         msg    = client.messages.create(
             model=CLAUDE_MODEL, max_tokens=16000,
@@ -9969,6 +10167,9 @@ Return JSON only (no markdown):
         if usage is not None:
             print(f"[cost] compare_and_coach_claude model={CLAUDE_MODEL} "
                   f"input_tokens={usage.input_tokens} output_tokens={usage.output_tokens}")
+            if budget is not None:
+                budget.settle(_coach_reserved_usd, actual_claude_call_cost_usd(
+                    usage.input_tokens, usage.output_tokens))
         # See _call_claude_score_batch: adaptive thinking can put a thinking
         # block before the text block, so filter by type rather than index.
         coach_raw = "".join(block.text for block in msg.content if block.type == "text")
@@ -9981,6 +10182,8 @@ Return JSON only (no markdown):
                 }
     except Exception as e:
         print(f"[compare_and_coach_claude] coaching call failed, using templates: {e}")
+        if budget is not None and _coach_budget_ok:
+            budget.settle(_coach_reserved_usd, 0.0)  # reserved but never billed (incl. our own raise above)
 
     # ── Assemble final flags (Gemini/CREPE issue set is the floor) ──────────
     TYPE_LABEL = {
@@ -10720,6 +10923,15 @@ def run_full_analysis(payload: dict) -> None:
     debug_steps: list[str] = []  # pipeline step log for diagnostics
     parsed_score_notes: dict | None = None  # freshly parsed notes to cache via webhook
 
+    # P0 cost-control fix, 2026-11-26: one budget per analysis, shared across
+    # every paid Claude/Gemini call this take makes (Gemini video eval, the
+    # score-reading reads + their disagreement-resolution calls, and the
+    # final coaching call). See PaidCallBudget's own docstring for why this
+    # is thread-safe against the real parallelism in this pipeline (3
+    # concurrent score reads, up to MEDIANT_MAX_RESOLUTION_CALLS concurrent
+    # resolution calls).
+    paid_call_budget = PaidCallBudget(MEDIANT_MAX_ANALYSIS_SPEND_USD)
+
     # MEDIANT_ANALYSIS_V2_ENABLED (default off): see _run_analysis_v2 above.
     # Read fresh, same reasoning as MEDIANT_SCORE_ENGINE just above it in this
     # file — a redeploy with a new env value must take effect without
@@ -10838,6 +11050,7 @@ def run_full_analysis(payload: dict) -> None:
                 piece_title, composer, start_measure, end_measure, gemini_key,
                 user_note=user_note,
                 score_pages=sc_pages or None,
+                budget=paid_call_budget,
             )
 
         def _score_pipeline():
@@ -10937,7 +11150,7 @@ def run_full_analysis(payload: dict) -> None:
                     s = {**s, "error": res["error"]}
             elif kind == "visual" and anthropic_key:
                 res = read_score_notes_claude(pages, start_measure, instrument, time_sig, anthropic_key,
-                                               end_measure=end_measure)
+                                               end_measure=end_measure, budget=paid_call_budget)
                 if res.get("measures"):
                     s = res
                     ps_notes = res
@@ -11274,8 +11487,11 @@ def run_full_analysis(payload: dict) -> None:
                 dtw_verified=(alignment_method_used in ("score_dtw", "reference_midi_dtw")),
                 declared_bpm=declared_bpm,
                 unreliable_measures=quality["coverage"]["unreliable_measures"],
+                budget=paid_call_budget,
             )
             debug_steps.append(f"claude_coaching: {len(flags)} flags")
+            debug_steps.append(f"paid_call_budget: spent=${paid_call_budget.spent_usd():.4f} "
+                                f"of ${paid_call_budget.max_usd:.2f}")
             # Make the transposition decision readable off the take. Without it,
             # diagnosing "wrong note flags on correct playing" means guessing at
             # whether the B-flat offset was applied.

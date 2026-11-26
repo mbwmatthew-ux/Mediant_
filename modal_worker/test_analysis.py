@@ -3889,7 +3889,7 @@ def test_read_score_notes_claude_routes_needs_resolution_to_resolve_measure_disa
     resolve_calls = []
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         resolve_calls.append({"candidates": candidates, "is_first": is_first_measure,
                               "is_last": is_last_measure})
         return {"notes": [{"pitch": "G5", "is_rest": False, "beat": 1.0,
@@ -3933,7 +3933,7 @@ def test_read_score_notes_claude_surfaces_unresolved_measure_count():
     _FakeClient = _fake_claude_read_stream(measures_json)
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         # resolve_measure_disagreement itself never fails open — it returns
         # the measure marked unresolved rather than a guessed answer.
         return {**candidates[0], "unresolved": True, "issues": ["could not confirm a reading"]}
@@ -4028,7 +4028,7 @@ def test_read_score_notes_claude_caps_resolution_fan_out():
     resolve_calls = []
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         resolve_calls.append(candidates[0]["number"])
         # Varies per call (not a fixed canned note) — a real resolution
         # would virtually never return byte-identical content for every
@@ -4052,19 +4052,22 @@ def test_read_score_notes_claude_caps_resolution_fan_out():
         _ac.Anthropic = _orig_ac
         w.resolve_measure_disagreement = _orig_resolve
 
-    check("the cap actually stops calls: at most 25 resolution calls were made "
+    _cap = w.MEDIANT_MAX_RESOLUTION_CALLS
+    _expected_unresolved = 28 - _cap
+    check(f"the cap actually stops calls: at most {_cap} resolution calls were made "
           "despite 28 measures needing resolution",
-          len(resolve_calls) == 25, f"calls={len(resolve_calls)} {resolve_calls}")
+          len(resolve_calls) == _cap, f"calls={len(resolve_calls)} {resolve_calls}")
     check("28 measures needed resolution and all 28 end up unresolved-or-resolved "
           "(none silently dropped from the result)",
           len(result.get("measures", [])) == 30, str(len(result.get("measures", []))))
-    check("the measures past the cap are marked unresolved WITHOUT a call ever being "
-          "made for them (3 = 28 disputed - 25 allowed calls)",
-          result.get("unresolved_measure_count") == 3, str(result.get("unresolved_measure_count")))
+    check(f"the measures past the cap are marked unresolved WITHOUT a call ever being "
+          f"made for them ({_expected_unresolved} = 28 disputed - {_cap} allowed calls)",
+          result.get("unresolved_measure_count") == _expected_unresolved,
+          str(result.get("unresolved_measure_count")))
     uncalled_unresolved = [m for m in result.get("measures", [])
                             if m.get("unresolved") and m["number"] not in resolve_calls]
     check("every capped-out measure's issues explain it was the call cap, not a failed call",
-          len(uncalled_unresolved) == 3 and
+          len(uncalled_unresolved) == _expected_unresolved and
           all("cap" in " ".join(m.get("issues") or []) for m in uncalled_unresolved),
           str(uncalled_unresolved))
 
@@ -4085,7 +4088,7 @@ def test_read_score_notes_claude_prioritizes_the_played_range_within_the_resolut
     resolve_calls = []
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         resolve_calls.append(candidates[0]["number"])
         return {"notes": [{"pitch": "G5", "is_rest": False, "beat": 1.0,
                            "duration_beats": 1.0 + 0.1 * len(resolve_calls),
@@ -4103,10 +4106,13 @@ def test_read_score_notes_claude_prioritizes_the_played_range_within_the_resolut
         _ac.Anthropic = _orig_ac
         w.resolve_measure_disagreement = _orig_resolve
 
-    check("the cap is still 25 total calls — prioritizing the played range costs nothing extra",
-          len(resolve_calls) == 25, f"calls={len(resolve_calls)} {resolve_calls}")
+    _cap = w.MEDIANT_MAX_RESOLUTION_CALLS
+    _expected_unresolved = 28 - _cap
+    check(f"the cap is still {_cap} total calls — prioritizing the played range costs nothing extra",
+          len(resolve_calls) == _cap, f"calls={len(resolve_calls)} {resolve_calls}")
     check("same total unresolved count as without prioritization (cost-neutral, just reordered)",
-          result.get("unresolved_measure_count") == 3, str(result.get("unresolved_measure_count")))
+          result.get("unresolved_measure_count") == _expected_unresolved,
+          str(result.get("unresolved_measure_count")))
     check("measures 28, 29, 30 (the student's declared range) all got a resolution call — "
           "under the old page-scan order these were exactly the ones starved by the cap",
           {28, 29, 30} <= set(resolve_calls), f"calls={resolve_calls}")
@@ -4136,7 +4142,7 @@ def test_read_score_notes_claude_pdf_page_attempts_resolution():
     resolve_calls = []
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         resolve_calls.append(measure_crop_bytes)
         return {"notes": [{"pitch": "G5", "is_rest": False, "beat": 1.0,
                            "duration_beats": 1.0, "articulation": None, "dynamic": None}]}
@@ -4194,7 +4200,7 @@ def test_read_score_notes_claude_multipage_pdf_refuses_whole_page_fallback():
     resolve_calls = []
 
     def _fake_resolve(measure_crop_bytes, candidates, instrument, time_sig, anthropic_api_key,
-                       is_first_measure=False, is_last_measure=False):
+                       is_first_measure=False, is_last_measure=False, budget=None):
         resolve_calls.append(measure_crop_bytes)
         return {"notes": [{"pitch": "G5", "is_rest": False, "beat": 1.0,
                            "duration_beats": 1.0, "articulation": None, "dynamic": None}]}

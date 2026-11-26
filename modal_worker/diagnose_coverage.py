@@ -81,7 +81,7 @@ def perform(score):
     return evs
 
 
-def run(evs, score, gemini=None, instrument="clarinet"):
+def run(evs, score, gemini=None, instrument="clarinet", unreliable_measures=None):
     aligned = w.dtw_align_to_score(evs, score, START, BPM_M, end_measure=END)
     acc = {}
     for e in aligned:
@@ -97,7 +97,7 @@ def run(evs, score, gemini=None, instrument="clarinet"):
         piece_title="Diag", composer="X", instrument=instrument,
         gemini_assessment=gemini or dict(EMPTY_GEMINI), anthropic_api_key="k",
         beats_per_measure=BPM_M, start_measure=START, end_measure=END,
-        dtw_verified=True)
+        dtw_verified=True, unreliable_measures=unreliable_measures)
 
 
 def kinds(flags):
@@ -357,6 +357,53 @@ def main():
     caveats = coverage_caveats(pages_read=3, pages_total=3, has_repeats=False)
     ROWS.append(("complete coverage declares nothing", "(silence)", not caveats,
                  f"caveats={caveats}" if caveats else ""))
+
+    # ── measure-confidence hedge: a flag landing on an assess_quality-flagged
+    # unreliable measure must not claim the same precise confidence as an
+    # ordinary flag (P0 hotfix, 2026-11-26 -- measure numbers themselves were
+    # never wrong, but a flag at an already-flagged-unreliable measure still
+    # presented at full confidence with no caveat connecting the two).
+    e = perform(sc)
+    for x in e[16:20]:
+        x["cents_offset"] = -34
+    plain_flags = run(e, sc)
+    hit = next((f for f in plain_flags if f["type"] == "intonation"), None)
+    ROWS.append(("intonation flag present before hedging it", "some flag",
+                 hit is not None, "" if hit else "no intonation flag produced"))
+    target_measure = hit["measure"] if hit else None
+
+    hedged_flags = run(e, sc, unreliable_measures=[target_measure] if target_measure else None)
+    hedged = next((f for f in hedged_flags if f["type"] == "intonation"
+                   and f["measure"] == target_measure), None)
+    ROWS.append(("flag at an unreliable measure gets a lower confidence",
+                 "confidence<92", bool(hedged and hedged["confidence"] < 92),
+                 f"confidence={hedged['confidence']}" if hedged else "no matching flag"))
+    ROWS.append(("  the hedge is explained in the flag body", "hedge text",
+                 bool(hedged and "approximate" in hedged["body"]),
+                 "" if hedged else ""))
+
+    other_measure = next(m for m in range(START, END + 1) if m != target_measure)
+    unaffected_flags = run(e, sc, unreliable_measures=[other_measure])
+    unaffected = next((f for f in unaffected_flags if f["type"] == "intonation"
+                        and f["measure"] == target_measure), None)
+    ROWS.append(("an ordinary measure elsewhere keeps full confidence", "confidence=92",
+                 bool(unaffected and unaffected["confidence"] == 92),
+                 f"confidence={unaffected['confidence']}" if unaffected else "no matching flag"))
+
+    # ── video direction: body/head-tilt descriptions must invert screen
+    # position, same as the existing hand-naming rule (P0 hotfix, 2026-11-26 --
+    # recordings are not mirrored, so an uncorrected screen-left reads as the
+    # player's own right). No live Gemini call here (no new paid inference) --
+    # this is a content contract on the shipped prompt text.
+    with open(w.__file__) as _f:
+        _src = _f.read()
+    ROWS.append(("the mirror-correction rule covers body direction, not just hands",
+                 "prompt text", "DESCRIBING BODY DIRECTION" in _src,
+                 "" if "DESCRIBING BODY DIRECTION" in _src else "section not found"))
+    ROWS.append(("  it states the recording is not mirrored", "prompt text",
+                 "is NOT mirrored" in _src, ""))
+    ROWS.append(("  it tells the model to invert screen position", "prompt text",
+                 "Invert screen position" in _src, ""))
 
     # ── rest violations: playing where the score is silent ────────────────
     # The silent row matters more than the defect row here: this detector

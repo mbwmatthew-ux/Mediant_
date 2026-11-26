@@ -3997,6 +3997,11 @@ NAMING A HAND — read this before writing "left" or "right":
 - If only ONE hand is visible, work out which one it is from that rule and say so explicitly (e.g. "left hand (upper, nearest the mouthpiece)"). Never describe a hand that is not in the frame.
 - If you cannot tell which hand it is, say "the visible hand" rather than guessing a side. Naming the wrong hand makes the whole observation useless to the student.
 
+DESCRIBING BODY DIRECTION (head tilt, body lean, which way the instrument points) — the same mirroring problem applies here and there is no instrument anchor to check it against:
+- This recording is NOT mirrored — it shows the player exactly as a person standing in front of them would see them. A camera facing the player shows the player's own right side on the LEFT side of your view, and the player's own left side on the RIGHT side of your view.
+- Always state the direction from the PLAYER'S own body (their left, their right), never from what side of your view it appears on. Invert screen position before naming a side, the same way you already do for hands.
+- If you are not confident which way is which after inverting, describe the motion without naming a side (e.g. "the head tilts to one side" or "leans away from center") rather than guessing — a specific side that is wrong is worse than no side at all.
+
 Be specific. For each issue include:
 - The PRINTED measure number from the score (e.g. "m.14") — read it directly off the page if the score is provided
 - The timestamp in the recording (e.g. "0:08")
@@ -8400,6 +8405,7 @@ def compare_and_coach_claude(
     end_measure: int | None = None,
     dtw_verified: bool = False,
     declared_bpm: float | None = None,
+    unreliable_measures: list[int] | None = None,
 ) -> list[dict]:
     # Reset before ANY early return can execute (there are three below). Modal
     # reuses warm containers across invocations, so without this reset an early
@@ -8409,6 +8415,14 @@ def compare_and_coach_claude(
     # at entry.
     global _LAST_EVIDENCE
     _LAST_EVIDENCE = {}
+
+    # Measures assess_quality already flagged as having an implausible aligned
+    # span (_find_alignment_anomalies) -- their time->measure mapping itself is
+    # suspect, so a flag landing on exactly one of these should not claim the
+    # same precise single-measure confidence as every other flag. Hedged at
+    # emission (below), not by dropping the flag: the observation may still be
+    # real, only its location is uncertain.
+    _unreliable_measure_set = set(unreliable_measures or [])
 
     # D1: measures the score reader could not read reliably. Computed here —
     # the earliest point in the function — and published to the module-level
@@ -9982,6 +9996,15 @@ Return JSON only (no markdown):
         if piece_len > 0:
             ts_end = min(ts_end, piece_len)
         ts_start, ts_end = round(max(0.0, ts_start), 3), round(max(ts_start, ts_end), 3)
+        # A flag whose own measure (or any measure in its range) was already
+        # named by assess_quality's alignment-anomaly check: its location,
+        # not necessarily its observation, is the uncertain part.
+        _flag_measures = range(iss["measure"], (m_end or iss["measure"]) + 1)
+        _location_uncertain = any(mm in _unreliable_measure_set for mm in _flag_measures)
+        _body = body
+        if _location_uncertain:
+            _body = (f"{body} (this measure's exact location in the recording could not be "
+                     f"reliably placed, so treat the measure number as approximate)")
         flags.append({
             "measure":              iss["measure"],
             "measure_end":          m_end,
@@ -9989,9 +10012,10 @@ Return JSON only (no markdown):
             "type":                 iss["type"],
             "title":                title,
             "raw_detail":           iss["observed"],
-            "detail":               body,
-            "body":                 body,
-            "confidence":           92 if iss["confirmed"] else 74,
+            "detail":               _body,
+            "body":                 _body,
+            "confidence":           (60 if _location_uncertain else
+                                      92 if iss["confirmed"] else 74),
             "timestamp_start":      ts_start,
             "timestamp_end":        ts_end,
             "cents_deviation":      iss["cents"],
@@ -11195,6 +11219,7 @@ def run_full_analysis(payload: dict) -> None:
                 end_measure=end_measure,
                 dtw_verified=(alignment_method_used in ("score_dtw", "reference_midi_dtw")),
                 declared_bpm=declared_bpm,
+                unreliable_measures=quality["coverage"]["unreliable_measures"],
             )
             debug_steps.append(f"claude_coaching: {len(flags)} flags")
             # Make the transposition decision readable off the take. Without it,

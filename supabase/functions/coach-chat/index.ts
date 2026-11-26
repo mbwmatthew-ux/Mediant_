@@ -84,7 +84,11 @@ serve(async (req) => {
       ? `\nThe student is currently asking about: measure ${activeFlag.measure}${activeFlag.measure_end ? `-${activeFlag.measure_end}` : ''}, `
         + `issue type "${activeFlag.type}" — "${activeFlag.title}".`
         + (activeFlag.detail ? `\nThe analysis said: "${activeFlag.detail}"` : '')
-        + `\nThis was measured from their actual recording, so treat it as established fact. `
+        + (activeFlag.location_uncertain
+            ? `\nThe measure number above could not be reliably placed in the recording -- the `
+              + `observation itself is real, but treat its exact measure location as approximate, `
+              + `not a confirmed fact. If the measure number comes up, say the location is approximate. `
+            : `\nThis was measured from their actual recording, so treat it as established fact. `)
         + `Never ask what they played, and never ask them to describe the passage — you have the analysis.`
       : ''
 

@@ -381,6 +381,9 @@ def main():
     ROWS.append(("  the hedge is explained in the flag body", "hedge text",
                  bool(hedged and "approximate" in hedged["body"]),
                  "" if hedged else ""))
+    ROWS.append(("  location_uncertain is set so callers don't infer from confidence alone",
+                 "location_uncertain=True", bool(hedged and hedged.get("location_uncertain") is True),
+                 f"location_uncertain={hedged.get('location_uncertain')}" if hedged else ""))
 
     other_measure = next(m for m in range(START, END + 1) if m != target_measure)
     unaffected_flags = run(e, sc, unreliable_measures=[other_measure])
@@ -389,6 +392,42 @@ def main():
     ROWS.append(("an ordinary measure elsewhere keeps full confidence", "confidence=92",
                  bool(unaffected and unaffected["confidence"] == 92),
                  f"confidence={unaffected['confidence']}" if unaffected else "no matching flag"))
+    ROWS.append(("  and location_uncertain is false/absent for it", "location_uncertain=False",
+                 bool(unaffected and not unaffected.get("location_uncertain")),
+                 f"location_uncertain={unaffected.get('location_uncertain')}" if unaffected else ""))
+
+    # ── posture direction: enforced in code, not just requested of Gemini
+    # (follow-up hotfix, 2026-11-26). Recognized directional phrasings are
+    # neutralized; an unrecognized one containing a bare left/right is
+    # omitted entirely rather than risk shipping an unverifiable side.
+    # technique_issues keeps its instrument-anchored left/right untouched.
+    g_posture_known = dict(EMPTY_GEMINI)
+    g_posture_known["posture_issues"] = [
+        "The student's head is slightly tilted to the left, which might affect embouchure (0:02)."]
+    posture_flags = run(perform(sc), sc, g_posture_known)
+    p = next((f for f in posture_flags if f["type"] == "posture"), None)
+    ROWS.append(("posture: a recognized direction phrase is neutralized", "no left/right",
+                 bool(p and "left" not in p["body"].lower() and "right" not in p["body"].lower()),
+                 f"body={p['body']!r}" if p else "no posture flag produced"))
+    ROWS.append(("  the rest of the observation survives neutralization", "text kept",
+                 bool(p and "tilted" in p["body"].lower() and "embouchure" in p["body"].lower()), ""))
+
+    g_posture_unknown = dict(EMPTY_GEMINI)
+    g_posture_unknown["posture_issues"] = [
+        "Their stance looks oddly left during this passage (0:02)."]
+    posture_flags_2 = run(perform(sc), sc, g_posture_unknown)
+    p2 = next((f for f in posture_flags_2 if f["type"] == "posture"), None)
+    ROWS.append(("posture: an unrecognized direction phrase is omitted, not guessed",
+                 "(silence)", p2 is None, f"got a flag anyway: {p2['body']!r}" if p2 else ""))
+
+    g_technique = dict(EMPTY_GEMINI)
+    g_technique["technique_issues"] = [
+        "The left hand fingers are hovering too far from the keys (0:02)."]
+    technique_flags = run(perform(sc), sc, g_technique)
+    t = next((f for f in technique_flags if f["type"] == "technique"), None)
+    ROWS.append(("technique: instrument-anchored hand text is NOT neutralized", "left hand kept",
+                 bool(t and "left hand" in t["body"].lower()),
+                 f"body={t['body']!r}" if t else "no technique flag produced"))
 
     # ── video direction: body/head-tilt descriptions must invert screen
     # position, same as the existing hand-naming rule (P0 hotfix, 2026-11-26 --

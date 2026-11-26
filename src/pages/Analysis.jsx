@@ -1142,7 +1142,7 @@ const videoRef    = useRef(null)
     ? Object.fromEntries(
         take.flags.map((f, i) => [
           `flag_${i}`,
-          { tag: `${f.measure_end ? `Measures ${f.measure}–${f.measure_end}` : `Measure ${f.measure}`} · ${capitalize(f.type)}`, title: f.title, body: f.detail ?? f.body ?? '', confidence: f.confidence ?? 100 },
+          { tag: `${f.location_uncertain ? 'Location uncertain' : (f.measure_end ? `Measures ${f.measure}–${f.measure_end}` : `Measure ${f.measure}`)} · ${capitalize(f.type)}`, title: f.title, body: f.detail ?? f.body ?? '', confidence: f.confidence ?? 100 },
         ])
       )
     : {}

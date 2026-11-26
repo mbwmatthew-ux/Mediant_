@@ -9697,6 +9697,37 @@ def compare_and_coach_claude(
     def _first_ts(text: str) -> float | None:
         mt = re.search(r'(\d+:\d{2})', text)
         return parse_mmss_to_seconds(mt.group(1)) if mt else None
+
+    # Enforced in code, not merely requested in the prompt: general posture
+    # (head/neck/body) has no instrument anchor the way hand identification
+    # does (see "NAMING A HAND" above), so we cannot verify Gemini actually
+    # inverted screen position for it. Neutralize the common directional
+    # phrasings; if an unanticipated phrasing still contains a bare
+    # left/right after that, drop the observation rather than risk shipping
+    # an unverifiable side. technique_issues is NOT run through this -- its
+    # left/right is instrument-anchored (hands, bow arm) and stays as-is.
+    _DIRECTION_VERB_RE = re.compile(
+        r'\b(tilt(?:ed|ing|s)?|lean(?:ed|ing|s)?|turn(?:ed|ing|s)?|point(?:ed|ing|s)?|'
+        r'drift(?:ed|ing|s)?|sway(?:ed|ing|s)?|shift(?:ed|ing|s)?)'
+        r'\s+(?:to(?:ward)?\s+(?:the\s+)?)?(left|right)\b', re.IGNORECASE)
+    _DIRECTION_PREP_RE = re.compile(r'\b(?:to|on)\s+the\s+(left|right)\b', re.IGNORECASE)
+    # "right shoulder raised", "left arm tense" -- an adjective directly on a
+    # body-part noun is at least as common a posture phrasing as "tilted to
+    # the right", and is just as mirror-dependent (there is no instrument
+    # anchor for a shoulder the way there is for a fretting hand).
+    _DIRECTION_BODYPART_RE = re.compile(
+        r'\b(left|right)\s+(side|shoulder|shoulders|arm|arms|elbow|elbows|'
+        r'knee|knees|hip|hips|foot|feet|leg|legs)\b', re.IGNORECASE)
+    _BARE_DIRECTION_RE = re.compile(r'\b(left|right)\b', re.IGNORECASE)
+
+    def _neutralize_posture_direction(text: str) -> str | None:
+        neutral = _DIRECTION_VERB_RE.sub(r'\1 to one side', text)
+        neutral = _DIRECTION_PREP_RE.sub('to one side', neutral)
+        neutral = _DIRECTION_BODYPART_RE.sub(r'one \2', neutral)
+        if _BARE_DIRECTION_RE.search(neutral):
+            return None  # unanticipated phrasing -- omit rather than guess
+        return neutral
+
     # Posture and technique are BODY observations, not events: you do not slouch
     # for one measure. Pinning them to a single measure (whatever measure happened
     # to contain a timestamp Gemini mentioned, or measure_lo when it mentioned
@@ -9709,6 +9740,11 @@ def compare_and_coach_claude(
     for _cat, _ftype in (("posture_issues", "posture"), ("technique_issues", "technique")):
         for obs in gemini_assessment.get(_cat, []):
             text = str(obs)
+            if _ftype == "posture":
+                _neutralized = _neutralize_posture_direction(text)
+                if _neutralized is None:
+                    continue  # unverifiable left/right claim -- omit, don't guess
+                text = _neutralized
             ts_all = [parse_mmss_to_seconds(x) for x in re.findall(r'(\d+:\d{2})', text)]
             ts_all = [t for t in ts_all if t is not None]
             if len(ts_all) >= 2:
@@ -9976,6 +10012,18 @@ Return JSON only (no markdown):
             f"{iss['observed']}. Play it slowly a few times, listening closely, "
             f"before taking it back up to tempo."
         )
+        # Second gate, at the actual output boundary: Claude's own coaching pass
+        # (coach.get(...) above) writes its own prose from the already-neutralized
+        # observation, and could in principle reintroduce "left"/"right" on its
+        # own. Catch that here too, not only at the Gemini-observation stage --
+        # "enforced", not merely requested of either model.
+        if iss["type"] == "posture":
+            _fallback_body = (f"{iss['observed']}. Play it slowly a few times, "
+                               f"listening closely, before taking it back up to tempo.")
+            _clean_title = _neutralize_posture_direction(title)
+            title = _clean_title if _clean_title is not None else TYPE_LABEL.get(iss["type"], "Posture")
+            _clean_body = _neutralize_posture_direction(body)
+            body = _clean_body if _clean_body is not None else _fallback_body
         # Build the loop window from the SAME mapping that produced the measure label
         # (measure_to_time_range is the exact inverse of time_to_measure). This is what
         # guarantees the Loop button always plays the measure(s) shown on the flag —
@@ -10016,6 +10064,12 @@ Return JSON only (no markdown):
             "body":                 _body,
             "confidence":           (60 if _location_uncertain else
                                       92 if iss["confirmed"] else 74),
+            # Explicit signal for callers (frontend flag card, Ask Coach context)
+            # to stop presenting `measure` as an exact verified location, rather
+            # than relying on them to infer it from the confidence number alone.
+            # The raw measure/measure_end fields above are left untouched for
+            # internal/diagnostic use (evidence.py, Loop button windowing).
+            "location_uncertain":   _location_uncertain,
             "timestamp_start":      ts_start,
             "timestamp_end":        ts_end,
             "cents_deviation":      iss["cents"],

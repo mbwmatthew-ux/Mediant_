@@ -3,7 +3,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import Anthropic from 'https://esm.sh/@anthropic-ai/sdk@0.30.0'
 import { corsHeaders } from '../_shared/cors.ts'
 import { sendEmail, emailWrapper, ctaButton } from '../_shared/email.ts'
-import { resolveWorkerUrl } from './worker-routing.ts'
+import { resolveWorkerUrl, shouldPauseForMaintenance } from './worker-routing.ts'
 
 // ── Gemini video analysis via Files API ───────────────────────────────────────
 // ── Tempo → seconds per measure ──────────────────────────────────────────────
@@ -1160,6 +1160,24 @@ serve(async (req: Request) => {
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     )
+
+    // ── Maintenance gate: configurable pause on new non-owner analyses ────────
+    // Set MEDIANT_MAINTENANCE_MODE=1 (or "true") to stop accepting NEW
+    // non-owner analysis submissions without touching anything else: no take
+    // row is inserted, no signed URLs are minted, no Modal dispatch happens —
+    // a paused request leaves nothing behind to execute later or retry.
+    // Existing completed reports, auth, and the owner-only cost-guarded
+    // canary are all unaffected. See shouldPauseForMaintenance's own comment
+    // for why it can never disagree with resolveWorkerUrl's owner check.
+    if (shouldPauseForMaintenance(user.id, Deno.env)) {
+      return new Response(
+        JSON.stringify({
+          error: 'Analysis is temporarily unavailable while we roll out an accuracy fix. '
+            + 'Please try again shortly — nothing was submitted.',
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json', ...CORS } },
+      )
+    }
 
     // ── Free tier gate: disabled during testing — re-enable before launch ────
     // const { data: sub } = await supabase

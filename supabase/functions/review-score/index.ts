@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
+import { shouldPauseForMaintenance } from '../_shared/maintenance-gate.ts'
 import { computeTranscriptionFingerprint, currentReviewEngineVersion, ownsScorePath } from '../_shared/score-review-gate.ts'
 
 // Score-review checkpoint, step 2: records the student's own explicit
@@ -20,6 +21,20 @@ serve(async (req: Request) => {
 
   const jsonHeaders = { 'Content-Type': 'application/json', ...CORS }
 
+  // Consistent with preview-score: no new work for non-owners while
+  // maintenance mode is on, even though this endpoint itself has no cost
+  // implication — matches "Keep production maintenance mode enabled
+  // throughout preparation" and avoids a confusing half-blocked state.
+  if (shouldPauseForMaintenance(user.id, Deno.env)) {
+    return new Response(
+      JSON.stringify({
+        error: 'Score review is temporarily unavailable while we finish rolling out. '
+          + 'Please try again shortly.',
+      }),
+      { status: 503, headers: jsonHeaders },
+    )
+  }
+
   try {
     const { scorePath, scorePaths, decision } = await req.json()
     if (decision !== 'approved' && decision !== 'rejected') {
@@ -36,7 +51,12 @@ serve(async (req: Request) => {
     if (Array.isArray(scorePaths) && safeScorePaths.length !== scorePaths.length) {
       return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: jsonHeaders })
     }
-    if (!safeScorePaths.length && (!scorePath || !ownsPath(scorePath))) {
+    // See preview-score/index.ts's identical fix for why this is split:
+    // a provided-but-not-owned scorePath is a 403, not a 400.
+    if (!safeScorePaths.length && scorePath && !ownsPath(scorePath)) {
+      return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: jsonHeaders })
+    }
+    if (!safeScorePaths.length && !scorePath) {
       return new Response(JSON.stringify({ error: 'scorePath or scorePaths is required' }), {
         status: 400, headers: jsonHeaders,
       })

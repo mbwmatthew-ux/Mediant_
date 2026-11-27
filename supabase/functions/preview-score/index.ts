@@ -2,6 +2,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
+import { shouldPauseForMaintenance } from '../_shared/maintenance-gate.ts'
 import { computeTranscriptionFingerprint, currentReviewEngineVersion, ownsScorePath } from '../_shared/score-review-gate.ts'
 
 // Score-review checkpoint, step 1: read the score fresh (same engine
@@ -37,6 +38,23 @@ serve(async (req: Request) => {
 
   const jsonHeaders = { 'Content-Type': 'application/json', ...CORS }
 
+  // This endpoint can trigger a real (budget-capped) score read on a cache
+  // miss, so it must honor the SAME maintenance pause as analyze-performance
+  // and generate-reference-audio — otherwise a non-owner could reach a real
+  // recognition call through the review flow while maintenance mode is
+  // supposed to be blocking all new work from non-owners ("MEDIANT —
+  // Direct Production Release Preparation", "Keep production maintenance
+  // mode enabled throughout preparation").
+  if (shouldPauseForMaintenance(user.id, Deno.env)) {
+    return new Response(
+      JSON.stringify({
+        error: 'Score review is temporarily unavailable while we finish rolling out. '
+          + 'Please try again shortly.',
+      }),
+      { status: 503, headers: jsonHeaders },
+    )
+  }
+
   try {
     const { scorePath, scorePaths, instrument, startMeasure } = await req.json()
 
@@ -48,7 +66,16 @@ serve(async (req: Request) => {
     if (Array.isArray(scorePaths) && safeScorePaths.length !== scorePaths.length) {
       return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: jsonHeaders })
     }
-    if (!safeScorePaths.length && (!scorePath || !ownsPath(scorePath))) {
+    // A singular scorePath that WAS provided but belongs to someone else is
+    // a distinct case from "nothing provided at all" -- the former is a
+    // real ownership violation (403), not a missing-field error (400).
+    // Found live during Phase 4 testing: this used to fall through to the
+    // 400 branch below, masking the denial with a misleading "required"
+    // message even though access was (correctly) still refused either way.
+    if (!safeScorePaths.length && scorePath && !ownsPath(scorePath)) {
+      return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: jsonHeaders })
+    }
+    if (!safeScorePaths.length && !scorePath) {
       return new Response(JSON.stringify({ error: 'scorePath or scorePaths is required' }), {
         status: 400, headers: jsonHeaders,
       })
@@ -119,32 +146,45 @@ serve(async (req: Request) => {
     // way review-score computes one for a human approval. Without this,
     // isScoreApprovedForGrading (which requires a non-null fingerprint)
     // would never actually approve a bypassed score for grading.
+    // .upsert(...) returns a PromiseLike query builder, not a native
+    // Promise -- chaining .catch() directly on it (without a preceding
+    // .then()) throws "catch is not a function" rather than catching
+    // anything. Found live during Phase 4 testing (a real 500 on an
+    // otherwise-successful preview). await + try/catch avoids the
+    // footgun entirely instead of relying on the .then()-before-.catch()
+    // chaining order other callers in this codebase happen to use.
     if (result.score && typeof result.score === 'object') {
       const reviewFingerprint = reviewStatus === 'approved'
         ? await computeTranscriptionFingerprint(result.score)
         : null
-      await admin.from('score_cache').upsert({
-        score_path: scoreCacheKey,
-        parsed_notes: result.score,
-        review_status: reviewStatus,
-        review_engine_version: reviewStatus === 'pending' ? null : currentReviewEngineVersion(Deno.env),
-        review_fingerprint: reviewFingerprint,
-        reviewed_at: reviewStatus === 'pending' ? null : new Date().toISOString(),
-      }, { onConflict: 'score_path' }).catch((e) =>
-        console.warn('[preview-score] score_cache upsert failed:', e?.message))
+      try {
+        await admin.from('score_cache').upsert({
+          score_path: scoreCacheKey,
+          parsed_notes: result.score,
+          review_status: reviewStatus,
+          review_engine_version: reviewStatus === 'pending' ? null : currentReviewEngineVersion(Deno.env),
+          review_fingerprint: reviewFingerprint,
+          reviewed_at: reviewStatus === 'pending' ? null : new Date().toISOString(),
+        }, { onConflict: 'score_path' })
+      } catch (e) {
+        console.warn('[preview-score] score_cache upsert failed:', (e as Error)?.message)
+      }
     } else if (reviewStatus === 'rejected') {
       // Fail-safe case (no measures / unrenderable) — still record the
       // rejection so a repeat submission of the SAME bad file doesn't
       // pay for another vision call just to re-discover the same result.
-      await admin.from('score_cache').upsert({
-        score_path: scoreCacheKey,
-        parsed_notes: { measures: [], error: result.error ?? 'unrenderable' },
-        review_status: 'rejected',
-        review_engine_version: currentReviewEngineVersion(Deno.env),
-        review_fingerprint: null,
-        reviewed_at: new Date().toISOString(),
-      }, { onConflict: 'score_path' }).catch((e) =>
-        console.warn('[preview-score] score_cache upsert (rejected) failed:', e?.message))
+      try {
+        await admin.from('score_cache').upsert({
+          score_path: scoreCacheKey,
+          parsed_notes: { measures: [], error: result.error ?? 'unrenderable' },
+          review_status: 'rejected',
+          review_engine_version: currentReviewEngineVersion(Deno.env),
+          review_fingerprint: null,
+          reviewed_at: new Date().toISOString(),
+        }, { onConflict: 'score_path' })
+      } catch (e) {
+        console.warn('[preview-score] score_cache upsert (rejected) failed:', (e as Error)?.message)
+      }
     }
 
     return new Response(JSON.stringify({

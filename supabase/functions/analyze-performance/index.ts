@@ -5,6 +5,7 @@ import { corsHeaders } from '../_shared/cors.ts'
 import { sendEmail, emailWrapper, ctaButton } from '../_shared/email.ts'
 import { resolveWorkerUrl, shouldPauseForMaintenance } from './worker-routing.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
+import { isScoreApprovedForGrading, scoreNeedsReview } from '../_shared/score-review-gate.ts'
 
 // ── Gemini video analysis via Files API ───────────────────────────────────────
 // ── Tempo → seconds per measure ──────────────────────────────────────────────
@@ -1269,6 +1270,34 @@ serve(async (req: Request) => {
         status: 403, headers: { 'Content-Type': 'application/json', ...CORS },
       })
     }
+
+    // ── Score-review gate ──────────────────────────────────────────────────
+    // Computed early (before the take row exists) and ahead of the
+    // background task's own identical scoreCacheKey computation below —
+    // intentionally duplicated rather than hoisting that whole block, since
+    // this is the only piece of it the gate needs and the background task's
+    // version stays untouched.
+    const earlyScoreCacheKey = safeScorePaths.length > 1 ? safeScorePaths.join('|') : scorePath
+    if (scorePath && scoreNeedsReview(scoreMimeType)) {
+      const { data: reviewRow } = await admin
+        .from('score_cache')
+        .select('review_status, review_engine_version')
+        .eq('score_path', earlyScoreCacheKey)
+        .maybeSingle()
+      if (!isScoreApprovedForGrading(reviewRow ?? null, Deno.env)) {
+        return new Response(
+          JSON.stringify({
+            error: 'This sheet music has not been reviewed yet. Please confirm the '
+              + "recognized notation matches your score before we grade a take against it.",
+            code: 'score_review_required',
+            scorePath,
+            reviewStatus: reviewRow?.review_status ?? 'pending',
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json', ...CORS } },
+        )
+      }
+    }
+
     // songId drives a reference-MIDI lookup (also signed with the service role);
     // only allow songs the caller owns so it can't pull another user's reference.
     if (songId) {

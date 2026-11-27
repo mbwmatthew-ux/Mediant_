@@ -6,6 +6,7 @@ import { extractAudioFeatures, extractScoreFacts } from '../lib/analysisEvidence
 import styles from './NewRecordingModal.module.css'
 import { playDrop, playTick, playAnalyzeStart, playAnalyzeComplete } from '../utils/sounds'
 import { searchInstruments } from '../lib/instruments'
+import ScoreReviewModal from './ScoreReviewModal'
 
 
 /* Extract sampled video frames for the analysis engine (best-effort, non-fatal). */
@@ -130,6 +131,11 @@ export default function NewRecordingModal({ open, onClose }) {
   const [phase, setPhase] = useState('idle') // idle | uploading | analyzing | error
   const [progress, setProgress] = useState(0)
   const [errorMsg, setErrorMsg] = useState('')
+  // Set when analyze-performance refuses a submission with
+  // code: 'score_review_required' (see ScoreReviewModal). Holds the exact
+  // paths that upload already produced so the review modal (and the
+  // eventual re-submit) use the SAME uploaded files, never a fresh upload.
+  const [scoreReview, setScoreReview] = useState(null) // { scorePath, scorePaths } | null
 
   const performanceFile = videoFile || audioFile
   // Everything is required now: a performance (video OR audio) AND at least one
@@ -426,7 +432,19 @@ export default function NewRecordingModal({ open, onClose }) {
       }
       if (!fnResp.ok) {
         let msg = `Analysis service returned ${fnResp.status}`
-        try { const b = await fnResp.json(); if (b?.error) msg = b.error } catch { /* keep */ }
+        let body = null
+        try { body = await fnResp.json(); if (body?.error) msg = body.error } catch { /* keep */ }
+        // Score-review checkpoint: this score hasn't been confirmed (or was
+        // previously rejected) yet — open the review flow instead of
+        // showing a plain error. The upload this attempt already did
+        // (filePath/scorePath/scorePaths) is cached in uploadedRef, so
+        // approving re-enters handleSubmit(true) without re-uploading.
+        if (body?.code === 'score_review_required') {
+          setPhase('idle')
+          setProgress(0)
+          setScoreReview({ scorePath, scorePaths })
+          return
+        }
         throw new Error(msg)
       }
       const jobResult = await fnResp.json()
@@ -806,6 +824,25 @@ export default function NewRecordingModal({ open, onClose }) {
           </>
         )}
       </div>
+      {scoreReview && (
+        <ScoreReviewModal
+          scorePath={scoreReview.scorePath}
+          scorePaths={scoreReview.scorePaths}
+          scoreFiles={scoreFiles}
+          instrument={instrument}
+          startMeasure={startMeasure ? parseInt(startMeasure, 10) : 1}
+          onApproved={() => { setScoreReview(null); handleSubmit(true) }}
+          onRejected={() => {
+            setScoreReview(null)
+            clearScoreSelection()
+            setQualityWarning(
+              "That page didn't match what Mediant recognized. Please upload a clearer "
+              + 'photo of the page, or a MusicXML/MXL file, and try again.',
+            )
+          }}
+          onClose={() => setScoreReview(null)}
+        />
+      )}
     </div>
   )
 }

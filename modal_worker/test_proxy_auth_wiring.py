@@ -25,7 +25,7 @@ def check(name, expect, ok, detail=""):
 
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.py")).read()
 
-PAID_INFERENCE_ENDPOINTS = ["analyze", "analyze_async", "generate_reference_audio_async"]
+PAID_INFERENCE_ENDPOINTS = ["analyze", "analyze_async", "generate_reference_audio_async", "preview_score"]
 DELIBERATELY_PUBLIC = ["check_score_quality"]
 
 for fn_name in PAID_INFERENCE_ENDPOINTS:

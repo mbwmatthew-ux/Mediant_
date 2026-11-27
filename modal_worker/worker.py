@@ -2047,6 +2047,80 @@ def parse_score_document(score_bytes: bytes, start_measure: int, instrument: str
     return parse_musicxml(score_bytes, start_measure, instrument)
 
 
+def score_dict_to_musicxml(score: dict) -> str | None:
+    """
+    Renders Mediant's internal score dict ({"measures": [{"number", "notes":
+    [{"pitch", "is_rest", "beat", "duration_beats"}]}]} — the same shape
+    page_omr_adapter, read_score_notes_claude, and parse_musicxml all
+    produce) back out as real MusicXML text, so the browser can show the
+    RECOGNIZED notation next to the original upload for the score-review
+    checkpoint (see "MEDIANT — Implement Score Verification Before
+    Grading"). Built with music21 (already a worker dependency) — no new
+    library, no notation editor, just a dict → Stream → MusicXML dump.
+
+    This is a faithful rendering of what was actually recognized, not a
+    music-theoretically ideal re-engraving: page-omr never recognizes a
+    time signature (score["time_signature"] is always None for it — see
+    score_pages_with_page_omr), so each measure's displayed meter is
+    DERIVED from that measure's own note/rest durations rather than from
+    a separately-recognized key/time glyph that doesn't exist yet. The
+    actual measure boundaries themselves come from the engine's real
+    barline positions (kern_to_measures assigns by POSITION, not a
+    collapsing .number, see that function's own docstring) — unchanged by
+    this function — so the student is reviewing the real recognized
+    measures/notes, just with an inferred display meter.
+
+    Returns None — the caller must fail safe and skip the preview rather
+    than show a misleading reconstruction — when the score has no
+    measures, no measure has any actual note/rest content, or building
+    the music21 Stream raises for any reason (malformed duration/pitch
+    data from a degenerate recognition).
+    """
+    import music21 as m21
+
+    measures = score.get("measures") or []
+    if not measures:
+        return None
+    if not any(n.get("duration_beats") for m in measures for n in (m.get("notes") or [])):
+        return None
+
+    try:
+        part = m21.stream.Part()
+        prev_meter_num: int | None = None
+        for m in measures:
+            notes = m.get("notes") or []
+            measure = m21.stream.Measure(number=int(m.get("number") or 0))
+            total_beats = 0.0
+            for n in notes:
+                dur = float(n.get("duration_beats") or 0.0)
+                if dur <= 0:
+                    continue
+                if n.get("is_rest") or not n.get("pitch"):
+                    el = m21.note.Rest()
+                else:
+                    el = m21.note.Note(n["pitch"])
+                el.duration = m21.duration.Duration(quarterLength=dur)
+                measure.append(el)
+                total_beats += dur
+            # Derived display meter — see docstring. Rounds to the nearest
+            # whole quarter-note beat; only inserted when it actually
+            # changes from the previous measure so the rendering doesn't
+            # show a meter change on every single bar.
+            meter_num = max(1, round(total_beats)) if total_beats > 0 else (prev_meter_num or 4)
+            if meter_num != prev_meter_num:
+                measure.insert(0, m21.meter.TimeSignature(f"{meter_num}/4"))
+                prev_meter_num = meter_num
+            part.append(measure)
+
+        out_score = m21.stream.Score()
+        out_score.append(part)
+        musicxml_bytes = m21.musicxml.m21ToXml.GeneralObjectExporter(out_score).parse()
+        return musicxml_bytes.decode("utf-8")
+    except Exception as e:
+        print(f"[score_dict_to_musicxml] failed to render score — failing safe: {e}")
+        return None
+
+
 def find_exported_musicxml(output_dir: str) -> str | None:
     import os
 
@@ -7014,6 +7088,42 @@ def read_score_notes_for_reference_audio(
         if not anthropic_api_key:
             return {"measures": [], "error": "vision reading not configured"}
         return read_score_notes_claude(pages, 1, instrument, "4/4", anthropic_api_key, budget=budget)
+    return {"measures": [], "error": f"unsupported score kind: {kind}"}
+
+
+def read_score_notes_for_review(
+    pages: list[tuple[bytes, str]], start_measure: int, instrument: str,
+    anthropic_api_key: str | None, budget: "PaidCallBudget | None" = None,
+) -> dict:
+    """
+    Reads already-downloaded score page(s) for the score-review checkpoint
+    (see "MEDIANT — Implement Score Verification Before Grading"), using
+    the SAME engine selection run_full_analysis's own _score_pipeline uses
+    (MEDIANT_SCORE_ENGINE=page_omr when set, Claude vision otherwise) —
+    unlike read_score_notes_for_reference_audio (Claude-only), this one
+    must match whatever grading will actually use, or the student would be
+    reviewing a different transcription than the one they're approving
+    for grading. Pages are passed in already downloaded/orientation-
+    normalized (the caller already does this for the download-once contract
+    this shares with run_full_analysis) rather than re-downloaded here.
+
+    Returns the same shape every other score reader returns: a dict with
+    "measures" (possibly empty) and optionally "error". Never raises.
+    """
+    if not pages:
+        return {"measures": [], "error": "no score pages provided"}
+
+    kind = sniff_score_kind(pages[0][0], pages[0][1], "")
+    if kind in ("xml", "mxl"):
+        return parse_score_document(pages[0][0], start_measure, instrument)
+    if kind == "visual":
+        import os
+        if (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower() == "page_omr":
+            from page_omr_adapter import score_pages_with_page_omr
+            return score_pages_with_page_omr(pages, start_measure)
+        if not anthropic_api_key:
+            return {"measures": [], "error": "vision reading not configured"}
+        return read_score_notes_claude(pages, start_measure, instrument, "4/4", anthropic_api_key, budget=budget)
     return {"measures": [], "error": f"unsupported score kind: {kind}"}
 
 
@@ -12012,6 +12122,117 @@ def generate_reference_audio_async(body: dict) -> dict:
     generate_reference_audio_background.spawn(body)
     print(f"[generate_reference_audio_async] spawned reference-audio generation for take {take_id}")
     return {"queued": True, "take_id": take_id}
+
+
+def _preview_score(body: dict) -> dict:
+    """
+    Plain, undecorated implementation of the score-review checkpoint's
+    score read (see "MEDIANT — Implement Score Verification Before
+    Grading"). Same split as _generate_reference_audio: Modal's decorators
+    are blanket-mocked in the local test harness, so the real logic lives
+    here and preview_score below is a thin decorated wrapper.
+
+    Reads the take's score page(s) fresh via read_score_notes_for_review
+    (same engine selection run_full_analysis's grading path uses) and
+    renders the result as MusicXML via score_dict_to_musicxml, so the
+    caller (supabase/functions/preview-score) can show the RECOGNIZED
+    notation next to the student's original upload and record their
+    review decision before any take is graded against this score.
+
+    Does no grading, no audio, no Gemini measure-position call — only the
+    score read itself, synchronous and fast enough to answer within one
+    HTTP request (unlike run_full_analysis's audio+coaching pipeline).
+
+    Accepts: score_urls (signed URL(s) for the score page(s)), instrument,
+    start_measure (default 1), anthropic_api_key (needed only for an
+    image/PDF score that isn't using the page-omr engine).
+
+    Returns: {
+      "review_status": "approved" | "pending" | "rejected",
+      "musicxml": str | None,
+      "renderable": bool,
+      "engine_source": str | None,   # score["source"], e.g. "page_omr"/"claude_vision"/"music21"
+      "measure_count": int,
+      "bypass_reason": "musicxml_mxl" | None,
+      "error": str | None,
+    }
+    `review_status` is only ever "approved" or "rejected" here WITHOUT a
+    human decision for the two cases Task 2 explicitly calls out: a
+    deterministic MusicXML/MXL parse (bypasses OMR review, but is not
+    labeled error-free — the frontend must show that disclaimer, this
+    endpoint only supplies bypass_reason so it can), and a read that
+    could not be rendered faithfully at all (fail safe, never show a
+    misleading preview for the student to rubber-stamp).
+    """
+    import httpx
+
+    score_urls = body.get("score_urls")
+    if not isinstance(score_urls, list) or not score_urls:
+        return {"error": "score_urls is required", "review_status": "rejected", "renderable": False}
+
+    instrument    = body.get("instrument") or ""
+    start_measure = int(body.get("start_measure") or 1)
+
+    pages: list[tuple[bytes, str]] = []
+    with httpx.Client(timeout=90) as client:
+        for u in score_urls:
+            if not u:
+                continue
+            try:
+                resp = client.get(u, follow_redirects=True)
+                resp.raise_for_status()
+                pages.append((_normalize_page_orientation(resp.content),
+                              page_mime_from_response(resp.headers.get("content-type"), body.get("score_mime_type") or "")))
+            except Exception as e:
+                print(f"[_preview_score] failed to download score page: {e}")
+    if not pages:
+        return {"error": "could not download any score pages", "review_status": "rejected", "renderable": False}
+
+    # No take-level PaidCallBudget exists here (this isn't inside
+    # run_full_analysis) -- reuses the SAME conservative default every
+    # other standalone score read in this file uses, so this call can't
+    # run uncapped.
+    budget = PaidCallBudget(MEDIANT_MAX_ANALYSIS_SPEND_USD)
+    score = read_score_notes_for_review(pages, start_measure, instrument,
+                                         body.get("anthropic_api_key"), budget=budget)
+
+    measures = score.get("measures") or []
+    musicxml = score_dict_to_musicxml(score) if measures else None
+    engine_source = score.get("source")
+    is_musicxml_bypass = engine_source == "music21"
+
+    if score.get("error") or not measures or musicxml is None:
+        review_status = "rejected"
+        bypass_reason = None
+    elif is_musicxml_bypass:
+        review_status = "approved"
+        bypass_reason = "musicxml_mxl"
+    else:
+        review_status = "pending"
+        bypass_reason = None
+
+    return {
+        "review_status":  review_status,
+        "musicxml":       musicxml,
+        "renderable":     musicxml is not None,
+        "engine_source":  engine_source,
+        "measure_count":  len(measures),
+        "bypass_reason":  bypass_reason,
+        "score":          score,
+        "error":          score.get("error"),
+    }
+
+
+@app.function(image=image, timeout=120)
+@modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
+def preview_score(body: dict) -> dict:
+    """Deployable wrapper. See _preview_score. Synchronous (no webhook) —
+    a single score read, not a full analysis, so it comfortably fits one
+    HTTP request/response cycle. requires_proxy_auth=True: this can
+    trigger a real paid Claude vision call, same posture as analyze/
+    analyze_async/generate_reference_audio_async (see the P0 production
+    security directive this project already completed)."""
+    return _preview_score(body)
 
 
 def _detect_screenshot(image_bytes: bytes) -> bool:

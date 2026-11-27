@@ -27,18 +27,8 @@ export function resolveWorkerUrl(userId: string, env: WorkerEnv): WorkerRoute {
   return { url: prodUrl, routedToCanary: false }
 }
 
-// Configurable pause on new non-owner analysis submissions (production
-// spending protection while a worker-side fix is being validated). Uses the
-// SAME owner comparison as resolveWorkerUrl above, so "exempt from the
-// pause" and "routed to the canary" can never disagree — a caller that
-// reaches the cost-guarded canary is never also blocked here, and no
-// non-owner caller can be exempted by accident.
-export function shouldPauseForMaintenance(userId: string, env: WorkerEnv): boolean {
-  const maintenanceOn = ['1', 'true'].includes(
-    (env.get('MEDIANT_MAINTENANCE_MODE') ?? '').trim().toLowerCase(),
-  )
-  if (!maintenanceOn) return false
-  const ownerUserId = env.get('MEDIANT_CANARY_OWNER_USER_ID')
-  const isOwner = !!ownerUserId && userId === ownerUserId
-  return !isOwner
-}
+// Moved to ../_shared/maintenance-gate.ts now that generate-reference-audio
+// needs the same gate (it has its own unguarded Claude vision call path —
+// see that function's own comment). Re-exported here so this module's
+// existing import sites and tests keep working unchanged.
+export { shouldPauseForMaintenance } from '../_shared/maintenance-gate.ts'

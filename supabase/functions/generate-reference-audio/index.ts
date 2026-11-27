@@ -2,6 +2,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
+import { shouldPauseForMaintenance } from '../_shared/maintenance-gate.ts'
 
 // The cached score a take's reference audio is built from is not guaranteed
 // to cover the whole piece from measure 1 — score_cache is shared across
@@ -41,6 +42,26 @@ serve(async (req: Request) => {
   const { user } = auth
 
   const jsonHeaders = { 'Content-Type': 'application/json', ...CORS }
+
+  // ── Maintenance gate ───────────────────────────────────────────────────
+  // This endpoint's Claude vision read (read_score_notes_for_reference_audio,
+  // reached via _generate_reference_audio in worker.py) calls
+  // read_score_notes_claude with no budget argument at all -- per that
+  // function's own reservation helper, "budget=None means no tracking is
+  // wanted at all -- always proceeds" -- so unlike analyze-performance's
+  // now-guarded path, a non-owner request here can still trigger a real,
+  // completely uncapped Claude vision call. Paused here under the SAME
+  // MEDIANT_MAINTENANCE_MODE flag until that path has its own cost
+  // protection (either a budget argument wired through, or its own guard).
+  if (shouldPauseForMaintenance(user.id, Deno.env)) {
+    return new Response(
+      JSON.stringify({
+        error: 'Reference audio generation is temporarily unavailable while we roll out '
+          + 'cost protections. Please try again shortly — nothing was submitted.',
+      }),
+      { status: 503, headers: jsonHeaders },
+    )
+  }
 
   try {
     const { takeId } = await req.json()

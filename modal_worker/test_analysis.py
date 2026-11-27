@@ -3660,7 +3660,7 @@ def test_generate_reference_audio_refuses_when_measures_are_unresolved():
     print("\n[104] reference audio REFUSES to synthesize when any measure is unresolved")
     called = {"synthesized": False}
 
-    def _fake_reader(score_urls, instrument, key):
+    def _fake_reader(score_urls, instrument, key, budget=None):
         return {
             "time_signature": "3/4",
             "measures": [
@@ -3702,7 +3702,7 @@ def test_generate_reference_audio_proceeds_when_nothing_is_unresolved():
     print("\n[105] reference audio still generates normally when every measure resolved confidently")
     called = {"synthesized": False}
 
-    def _fake_reader(score_urls, instrument, key):
+    def _fake_reader(score_urls, instrument, key, budget=None):
         return {
             "time_signature": "3/4",
             "measures": [
@@ -5020,6 +5020,9 @@ def test_reference_audio_endpoint_prefers_fresh_read_over_provided_score():
                 content=[types.SimpleNamespace(type="text", text=self._payload)], stop_reason="end_turn")
 
     class _FakeMessages:
+        def count_tokens(self, **kw):
+            return types.SimpleNamespace(input_tokens=1200)
+
         def stream(self, **kw):
             # Notes vary per measure (not a fixed "C4" for all five) — real
             # sheet music essentially never has byte-identical adjacent
@@ -5054,6 +5057,14 @@ def test_reference_audio_endpoint_prefers_fresh_read_over_provided_score():
     _orig_ac, _orig_httpx = _ac.Anthropic, _httpx.Client
     _ac.Anthropic = _FakeClient
     _httpx.Client = _FakeHttpClient
+    # This test verifies fresh-read-preferred-over-stale-fallback logic, a
+    # concern separate from cost control -- fund the budget generously so a
+    # real reservation (dominated by the fixed max_tokens=64000 output
+    # ceiling, ~$0.96, which the real $0.25 default can never fit -- see
+    # test_cost_control.py section 11) doesn't mask the behavior this test
+    # exists to check.
+    _orig_budget = w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD
+    w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = 10.0
     try:
         res = w._generate_reference_audio({
             "score_urls": ["https://example.test/p1.png"],
@@ -5064,6 +5075,7 @@ def test_reference_audio_endpoint_prefers_fresh_read_over_provided_score():
         })
     finally:
         _ac.Anthropic, _httpx.Client = _orig_ac, _orig_httpx
+        w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = _orig_budget
 
     check("returns audio, not an error", "audio_base64" in res, str(res))
     check("timeline reflects the FRESH 5-measure read, not the stale 1-measure fallback",
@@ -5190,6 +5202,9 @@ def test_reference_audio_background_posts_success_to_webhook():
                 content=[types.SimpleNamespace(type="text", text=self._payload)], stop_reason="end_turn")
 
     class _FakeMessages:
+        def count_tokens(self, **kw):
+            return types.SimpleNamespace(input_tokens=1200)
+
         def stream(self, **kw):
             return _FakeStream(_json.dumps({
                 "key_signature": None, "time_signature": "4/4", "tempo_marking": None,
@@ -5220,6 +5235,10 @@ def test_reference_audio_background_posts_success_to_webhook():
     _orig_ac, _orig_httpx = _ac.Anthropic, _httpx.Client
     _ac.Anthropic = _FakeAnthropicClient
     _httpx.Client = _FakeHttpClient
+    # Webhook-plumbing concern, separate from cost control -- fund the
+    # budget generously, same reasoning as test [66] above.
+    _orig_budget = w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD
+    w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = 10.0
     try:
         w._generate_reference_audio_background({
             "take_id": "take-123",
@@ -5233,6 +5252,7 @@ def test_reference_audio_background_posts_success_to_webhook():
         })
     finally:
         _ac.Anthropic, _httpx.Client = _orig_ac, _orig_httpx
+        w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = _orig_budget
 
     check("posts to the exact webhook_url given", captured.get("webhook_url") == "https://example.test/webhook",
           str(captured.get("webhook_url")))
@@ -5291,7 +5311,7 @@ def test_reference_audio_background_posts_human_readable_message_for_uncertain_r
     import types
     captured = {}
 
-    def _fake_reader(score_urls, instrument, key):
+    def _fake_reader(score_urls, instrument, key, budget=None):
         return {
             "time_signature": "3/4",
             "measures": [

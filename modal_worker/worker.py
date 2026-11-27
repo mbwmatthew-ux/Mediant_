@@ -389,6 +389,19 @@ image = image.add_local_python_source(
 MEDIANT_MAX_ANALYSIS_SPEND_USD = float(os.environ.get("MEDIANT_MAX_ANALYSIS_SPEND_USD", "0.25"))
 MEDIANT_MAX_RESOLUTION_CALLS = int(os.environ.get("MEDIANT_MAX_RESOLUTION_CALLS", "8"))
 
+# generate_reference_audio_background's own fresh Claude-vision score read
+# (read_score_notes_for_reference_audio, reached with no analysis in
+# progress at all -- no take-level budget exists for it) reuses the exact
+# same read_score_notes_claude/_call_claude_score_batch machinery as the
+# main analysis path, at the exact same cost: the $0.996 single-batch
+# reservation above applies here unchanged (same max_tokens=64000 ceiling,
+# same prompt). Same conservative default as analysis -- deliberately NOT a
+# bigger number sized to let it through, because there is no smaller,
+# cheaper call shape for this read today (same honest "it doesn't fit"
+# finding as MEDIANT_MAX_ANALYSIS_SPEND_USD's own comment, not a guess).
+MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = float(
+    os.environ.get("MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD", "0.25"))
+
 # claude-sonnet-5, standard pricing (the $2/$10 intro rate expired 2026-08-31).
 CLAUDE_SONNET_5_INPUT_PER_TOKEN = 3.00 / 1_000_000
 CLAUDE_SONNET_5_OUTPUT_PER_TOKEN = 15.00 / 1_000_000
@@ -6950,7 +6963,10 @@ def generate_reference_audio(score: dict, instrument: str, bpm: float) -> tuple[
     return buf.getvalue(), timeline
 
 
-def read_score_notes_for_reference_audio(score_urls: list[str], instrument: str, anthropic_api_key: str) -> dict:
+def read_score_notes_for_reference_audio(
+    score_urls: list[str], instrument: str, anthropic_api_key: str,
+    budget: "PaidCallBudget | None" = None,
+) -> dict:
     """
     Downloads a take's score page(s) fresh and reads them via Claude vision,
     always anchored at measure 1 — deliberately NOT whatever measure any
@@ -6997,7 +7013,7 @@ def read_score_notes_for_reference_audio(score_urls: list[str], instrument: str,
     if kind == "visual":
         if not anthropic_api_key:
             return {"measures": [], "error": "vision reading not configured"}
-        return read_score_notes_claude(pages, 1, instrument, "4/4", anthropic_api_key)
+        return read_score_notes_claude(pages, 1, instrument, "4/4", anthropic_api_key, budget=budget)
     return {"measures": [], "error": f"unsupported score kind: {kind}"}
 
 
@@ -11766,8 +11782,12 @@ def _generate_reference_audio(body: dict) -> dict:
     score = None
     score_urls = body.get("score_urls")
     if isinstance(score_urls, list) and score_urls:
+        # No take-level PaidCallBudget exists here (this isn't inside
+        # run_full_analysis) -- a dedicated one, same conservative default,
+        # so the fresh vision read it's about to attempt can't run uncapped.
+        ref_audio_budget = PaidCallBudget(MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD)
         score = read_score_notes_for_reference_audio(
-            score_urls, instrument, body.get("anthropic_api_key"))
+            score_urls, instrument, body.get("anthropic_api_key"), budget=ref_audio_budget)
         if not score.get("measures"):
             print(f"[_generate_reference_audio] fresh read empty/failed "
                   f"({score.get('error')}), trying fallback score")

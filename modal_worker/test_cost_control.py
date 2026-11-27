@@ -571,6 +571,124 @@ check(f"cached-score path, WORST case: Gemini (${gemini_worstcase_reservation:.4
       f"gemini_fits={fits_gemini_worst} coaching_fits={fits_coaching_after_worst} "
       f"total=${gemini_worstcase_reservation + coaching_reservation:.4f}")
 
+# ── 11. generate-reference-audio's own budget (MEDIANT — Close the Last ──
+# Uncapped Owner Feature): read_score_notes_for_reference_audio used to call
+# read_score_notes_claude with no budget at all -- found while verifying
+# Modal endpoint auth. Same conservative $0.25 default, same reservation
+# machinery, no new confidence framework. A minimal fake GET client stands
+# in for the real page download (read_score_notes_for_reference_audio's own
+# httpx usage is a GET, unlike Gemini's POST-only fake above), scoped to
+# this section only and restored after.
+class _FakeGetResponse:
+    def __init__(self):
+        self.content = b"fake-score-page-bytes"
+        self.headers = {"content-type": "image/jpeg"}
+
+    def raise_for_status(self):
+        pass
+
+
+class _FakeGetClient:
+    def __init__(self, **kw): pass
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def get(self, url, **kw): return _FakeGetResponse()
+
+
+_orig_sniff = w.sniff_score_kind
+_orig_httpx_client = sys.modules["httpx"].Client
+w.sniff_score_kind = lambda *a, **kw: "visual"
+sys.modules["httpx"].Client = _FakeGetClient
+try:
+    # 11a. Realistic input (the same 12,145-token figure proven above) means
+    # the single reservation this read needs ($0.9964) cannot fit $0.25 --
+    # fails closed, zero generation calls, same honest answer as section 10.
+    COUNT_TOKENS_CONFIG["input_tokens"] = REALISTIC_SCORE_BATCH_INPUT_TOKENS
+    stream_before = CALL_COUNT["stream"]
+    ref_budget = w.PaidCallBudget(w.MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD)
+    result = w.read_score_notes_for_reference_audio(["http://fake/page1"], "clarinet", "fake-key", budget=ref_budget)
+    check("reference-audio read with realistic input: fails closed, no generation call made",
+          "measures=[] + budget error",
+          result.get("measures") == [] and "budget" in (result.get("error") or ""),
+          str(result))
+    check("reference-audio read with realistic input: zero NEW stream (generation) calls",
+          "0 new calls", CALL_COUNT["stream"] == stream_before,
+          f"stream calls before={stream_before} after={CALL_COUNT['stream']}")
+
+    # 11b. Proves the gate is a real, size-dependent conditional, not a
+    # permanently-closed door -- NOT by shrinking the input (the call's own
+    # fixed max_tokens=64000 ceiling alone reserves ~$0.96, which exceeds
+    # $0.25 regardless of input size, discovered by this test's own first
+    # draft failing here), but by using a larger budget, same as a real
+    # deliberate decision to raise MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD
+    # would. Proves this is a real, configurable gate, not a hardcoded
+    # always-reject.
+    COUNT_TOKENS_CONFIG["input_tokens"] = REALISTIC_SCORE_BATCH_INPUT_TOKENS
+    stream_before = CALL_COUNT["stream"]
+    generous_budget = w.PaidCallBudget(10.0)
+    result2 = w.read_score_notes_for_reference_audio(["http://fake/page1"], "clarinet", "fake-key", budget=generous_budget)
+    calls_per_read = CALL_COUNT["stream"] - stream_before
+    check("reference-audio read with a sufficiently large budget: the call proceeds "
+          "(read_score_notes_claude's own independent-read reconciliation makes more than "
+          "one stream call per read -- unrelated to this fix, same as every other call site)",
+          "> 0 new stream calls", calls_per_read > 0,
+          f"stream calls before={stream_before} after={CALL_COUNT['stream']}")
+    check("...and returns the real (fake) parsed shape, not a budget error",
+          "no error", not result2.get("error"), str(result2))
+    check("...and the budget was actually debited (not bypassed)",
+          "< $10.00 remaining", generous_budget.remaining_usd() < 10.0,
+          f"remaining=${generous_budget.remaining_usd():.4f}")
+
+    # 11c. Each call gets its OWN fresh budget -- not a shared/leftover one.
+    # Reusing the generously-funded case twice in a row must succeed both
+    # times, each making the SAME number of stream calls as the single call
+    # just measured above (calls_per_read) -- not a reduced count from a
+    # partially-exhausted shared budget.
+    stream_before = CALL_COUNT["stream"]
+    w.read_score_notes_for_reference_audio(["http://fake/page1"], "clarinet", "fake-key",
+                                            budget=w.PaidCallBudget(10.0))
+    w.read_score_notes_for_reference_audio(["http://fake/page1"], "clarinet", "fake-key",
+                                            budget=w.PaidCallBudget(10.0))
+    check("two separate calls each get a fresh budget (not cumulative exhaustion)",
+          f"{calls_per_read * 2} new stream calls", CALL_COUNT["stream"] == stream_before + calls_per_read * 2,
+          f"stream calls before={stream_before} after={CALL_COUNT['stream']}")
+
+    # 11d. _generate_reference_audio's own integration: budget exhausted on
+    # the fresh read, but a legacy `score` fallback is present in the body ->
+    # existing fallback logic (unchanged by this fix) must still produce
+    # real output, not an error, using zero additional paid calls.
+    COUNT_TOKENS_CONFIG["input_tokens"] = REALISTIC_SCORE_BATCH_INPUT_TOKENS
+    stream_before = CALL_COUNT["stream"]
+    fallback_score = {"measures": [{"number": 1, "notes": [
+        {"pitch": "C4", "beat": 1.0, "duration_beats": 1.0}]}]}
+    resp = w._generate_reference_audio({
+        "instrument": "clarinet", "bpm": 120,
+        "score_urls": ["http://fake/page1"], "anthropic_api_key": "fake-key",
+        "score": fallback_score,
+    })
+    check("_generate_reference_audio: budget-exhausted fresh read falls back to the legacy "
+          "score, same existing fallback logic, no crash", "no error", not resp.get("error"), str(resp)[:200])
+    check("_generate_reference_audio: the exhausted fresh-read attempt still made zero "
+          "generation calls", "0 new calls", CALL_COUNT["stream"] == stream_before,
+          f"stream calls before={stream_before} after={CALL_COUNT['stream']}")
+
+    # 11e. No fallback available at all -> a clean, honest error, not a crash
+    # and not a silently-empty "success".
+    COUNT_TOKENS_CONFIG["input_tokens"] = REALISTIC_SCORE_BATCH_INPUT_TOKENS
+    resp_no_fallback = w._generate_reference_audio({
+        "instrument": "clarinet", "bpm": 120,
+        "score_urls": ["http://fake/page1"], "anthropic_api_key": "fake-key",
+    })
+    check("_generate_reference_audio: budget-exhausted with NO fallback score returns a "
+          "clean error, not a crash or silent success",
+          "score with at least one measure is required",
+          resp_no_fallback.get("error") == "score with at least one measure is required",
+          str(resp_no_fallback))
+finally:
+    w.sniff_score_kind = _orig_sniff
+    sys.modules["httpx"].Client = _orig_httpx_client
+    COUNT_TOKENS_CONFIG["input_tokens"] = 1200  # restore the file's own default
+
 # ── report ──
 width = max(len(r[0]) for r in ROWS) + 2
 print("\n" + "=" * (width + 40))

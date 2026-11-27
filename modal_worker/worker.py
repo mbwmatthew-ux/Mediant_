@@ -3667,7 +3667,7 @@ def dtw_align_to_reference(
     memory=4096,
     min_containers=1,
 )
-@modal.fastapi_endpoint(method="POST", docs=True)
+@modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
 def analyze(body: dict) -> dict:
     """
     Main analysis endpoint.
@@ -11715,7 +11715,7 @@ def run_full_analysis(payload: dict) -> None:
 # ── Fire-and-forget dispatcher endpoint ───────────────────────────────────
 
 @app.function(image=image, timeout=30, min_containers=1)
-@modal.fastapi_endpoint(method="POST", docs=True)
+@modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
 def analyze_async(body: dict) -> dict:
     """
     Validates payload, spawns run_full_analysis in the background, returns immediately.
@@ -11977,7 +11977,7 @@ def generate_reference_audio_background(payload: dict) -> None:
 
 
 @app.function(image=image, timeout=30)
-@modal.fastapi_endpoint(method="POST", docs=True)
+@modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
 def generate_reference_audio_async(body: dict) -> dict:
     """
     Validates the request, spawns generate_reference_audio_background in

@@ -4,6 +4,7 @@ import Anthropic from 'https://esm.sh/@anthropic-ai/sdk@0.30.0'
 import { corsHeaders } from '../_shared/cors.ts'
 import { sendEmail, emailWrapper, ctaButton } from '../_shared/email.ts'
 import { resolveWorkerUrl, shouldPauseForMaintenance } from './worker-routing.ts'
+import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
 
 // ── Gemini video analysis via Files API ───────────────────────────────────────
 // ── Tempo → seconds per measure ──────────────────────────────────────────────
@@ -1404,7 +1405,7 @@ serve(async (req: Request) => {
         if (modalUrl) {
           const dispatchRes = await fetch(modalUrl, {
             method:  'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...modalProxyAuthHeaders(Deno.env) },
             body: JSON.stringify({
               take_id:              takeId,
               webhook_url:          `${Deno.env.get('SUPABASE_URL')}/functions/v1/analysis-webhook`,

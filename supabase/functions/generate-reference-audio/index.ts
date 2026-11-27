@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
+import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
 
 // The cached score a take's reference audio is built from is not guaranteed
 // to cover the whole piece from measure 1 — score_cache is shared across
@@ -197,7 +198,7 @@ serve(async (req: Request) => {
 
     const spawnRes = await fetch(modalUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...modalProxyAuthHeaders(Deno.env) },
       body: JSON.stringify({
         take_id: takeId,
         job_token: jobToken,

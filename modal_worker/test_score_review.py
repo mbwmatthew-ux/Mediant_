@@ -238,6 +238,26 @@ try:
     check("[7] measures present but unrenderable (malformed recognition) -> still rejected, "
           "not a half-broken preview", "rejected", resp2["review_status"] == "rejected",
           str(resp2.get("review_status")))
+
+    # Task 3 ("MEDIANT -- Score Review: Final Predeployment Corrections"):
+    # a timeout/unexpected exception from the read itself (not just an
+    # honest {"error": ...} return) must also fail safe -- rejected, no
+    # crash leaking an opaque 500, and critically NO retry (call count
+    # stays at exactly 1).
+    read_calls = {"count": 0}
+
+    def _raising_reader(*a, **kw):
+        read_calls["count"] += 1
+        raise TimeoutError("vision call timed out")
+
+    w.read_score_notes_for_review = _raising_reader
+    resp3 = w._preview_score({"score_urls": ["http://fake/page1"], "instrument": "flute",
+                               "anthropic_api_key": "fake-key"})
+    check("[Task3] an exception from the read (e.g. a timeout) fails safe -> rejected, no crash",
+          "rejected", resp3["review_status"] == "rejected", str(resp3.get("review_status")))
+    check("[Task3] ...renderable=False", "False", resp3["renderable"] is False)
+    check("[Task3] ...no automatic retry -- exactly one attempt", "1 call", read_calls["count"] == 1,
+          f"calls={read_calls['count']}")
 finally:
     w.read_score_notes_for_review = _orig_read_review
 

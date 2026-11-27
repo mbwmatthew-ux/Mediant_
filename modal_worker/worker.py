@@ -12191,10 +12191,24 @@ def _preview_score(body: dict) -> dict:
     # No take-level PaidCallBudget exists here (this isn't inside
     # run_full_analysis) -- reuses the SAME conservative default every
     # other standalone score read in this file uses, so this call can't
-    # run uncapped.
+    # run uncapped. At $0.25, a real Claude-vision score-batch read never
+    # fits (see test_cost_control.py's own documented finding: the fixed
+    # max_tokens=64000 output ceiling alone reserves ~$0.9964 regardless of
+    # input size) -- so for the owner-only trial this endpoint effectively
+    # permits page-omr (free, local CPU) and fails closed on Claude vision,
+    # by design, not by accident. No automatic retry and no paid fallback
+    # on any failure path below -- one attempt, one answer.
     budget = PaidCallBudget(MEDIANT_MAX_ANALYSIS_SPEND_USD)
-    score = read_score_notes_for_review(pages, start_measure, instrument,
-                                         body.get("anthropic_api_key"), budget=budget)
+    try:
+        score = read_score_notes_for_review(pages, start_measure, instrument,
+                                             body.get("anthropic_api_key"), budget=budget)
+    except Exception as e:
+        # Fail safe on any unexpected error (timeout, malformed response,
+        # a future engine that doesn't honor "never raises") -- never let
+        # an exception here surface as an opaque 500 the caller could
+        # mistake for anything other than "nothing to review yet".
+        print(f"[_preview_score] read_score_notes_for_review raised — failing safe: {e}")
+        return {"error": f"score read failed: {e}", "review_status": "rejected", "renderable": False}
 
     measures = score.get("measures") or []
     musicxml = score_dict_to_musicxml(score) if measures else None

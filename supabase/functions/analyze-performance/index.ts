@@ -1277,14 +1277,24 @@ serve(async (req: Request) => {
     // intentionally duplicated rather than hoisting that whole block, since
     // this is the only piece of it the gate needs and the background task's
     // version stays untouched.
+    //
+    // approvedScoreNotes captures the EXACT parsed_notes this check just
+    // verified (review_status + engine version + content fingerprint all
+    // agree) so the background task below can hand that same object
+    // straight to Modal as cached_score_notes, instead of re-querying
+    // score_cache a second time later — a second read reopens exactly the
+    // race this gate exists to close (something could overwrite
+    // parsed_notes in between) and would silently defeat the fingerprint
+    // check that just ran.
     const earlyScoreCacheKey = safeScorePaths.length > 1 ? safeScorePaths.join('|') : scorePath
+    let approvedScoreNotes: unknown = null
     if (scorePath && scoreNeedsReview(scoreMimeType)) {
       const { data: reviewRow } = await admin
         .from('score_cache')
-        .select('review_status, review_engine_version')
+        .select('review_status, review_engine_version, review_fingerprint, parsed_notes')
         .eq('score_path', earlyScoreCacheKey)
         .maybeSingle()
-      if (!isScoreApprovedForGrading(reviewRow ?? null, Deno.env)) {
+      if (!(await isScoreApprovedForGrading(reviewRow ?? null, Deno.env))) {
         return new Response(
           JSON.stringify({
             error: 'This sheet music has not been reviewed yet. Please confirm the '
@@ -1296,6 +1306,7 @@ serve(async (req: Request) => {
           { status: 409, headers: { 'Content-Type': 'application/json', ...CORS } },
         )
       }
+      approvedScoreNotes = reviewRow!.parsed_notes
     }
 
     // songId drives a reference-MIDI lookup (also signed with the service role);
@@ -1400,8 +1411,17 @@ serve(async (req: Request) => {
           ? safeScorePaths.join('|')
           : scorePath
 
-        let cachedScoreNotes: unknown = null
-        if (scorePath && scoreMimeType && /pdf|image/i.test(scoreMimeType)) {
+        // Reuse the EXACT row the score-review gate already verified above
+        // (status + engine version + content fingerprint) rather than
+        // re-querying score_cache here — a second, later read would reopen
+        // the same race the gate exists to close (something could
+        // overwrite parsed_notes in the gap between the two reads) and
+        // would silently defeat the fingerprint check. For a score that
+        // never needed review (MusicXML/MXL, or no score at all),
+        // approvedScoreNotes is null and this falls through to the
+        // original cache lookup, unchanged.
+        let cachedScoreNotes: unknown = approvedScoreNotes
+        if (!cachedScoreNotes && scorePath && scoreMimeType && /pdf|image/i.test(scoreMimeType)) {
           const { data: cacheRow } = await admin
             .from('score_cache').select('parsed_notes').eq('score_path', scoreCacheKey).maybeSingle()
           if (cacheRow?.parsed_notes) {

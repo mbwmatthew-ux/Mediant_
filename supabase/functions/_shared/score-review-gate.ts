@@ -12,6 +12,8 @@ export type ScoreReviewEnv = { get(key: string): string | undefined }
 export type ScoreReviewRow = {
   review_status: string | null
   review_engine_version: string | null
+  review_fingerprint: string | null
+  parsed_notes: unknown
 } | null
 
 // Owner-set escape hatch for Task 3's "invalidate verification if ...
@@ -30,9 +32,58 @@ export function currentReviewEngineVersion(env: ScoreReviewEnv): string {
   return env.get('MEDIANT_SCORE_REVIEW_ENGINE_VERSION') || 'v1'
 }
 
-export function isScoreApprovedForGrading(row: ScoreReviewRow, env: ScoreReviewEnv): boolean {
+// Deterministic content fingerprint of a parsed-score dict — sorts object
+// keys at every level before stringifying so the hash never depends on
+// insertion/column order (Postgres JSONB round-trips do not guarantee
+// that), only on actual content. Used to bind a review decision to the
+// EXACT transcription the student was shown, not merely to the row it
+// happened to live in.
+function canonicalStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalStringify).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>).sort()
+    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalStringify((value as Record<string, unknown>)[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+export async function computeTranscriptionFingerprint(parsedNotes: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(canonicalStringify(parsedNotes))
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// A score is approved for grading only when ALL of: (1) a human actually
+// approved it, (2) at the engine version still current, AND (3) the
+// transcription actually cached right now hashes to what was approved —
+// catching the case where some OTHER write (most concretely:
+// analysis-webhook's own pre-existing score_cache upsert, which updates
+// `parsed_notes` on a cache miss without touching review_status at all)
+// silently replaced the approved transcription with a different one while
+// leaving review_status='approved' untouched. Never trust review_status
+// alone — it is only ever meaningful paired with the fingerprint check
+// against whatever parsed_notes currently lives in the row the caller is
+// about to actually use for grading, so call this with the SAME row's
+// parsed_notes that will be passed through to the worker.
+export async function isScoreApprovedForGrading(row: ScoreReviewRow, env: ScoreReviewEnv): Promise<boolean> {
   if (!row || row.review_status !== 'approved') return false
-  return row.review_engine_version === currentReviewEngineVersion(env)
+  if (row.review_engine_version !== currentReviewEngineVersion(env)) return false
+  if (!row.review_fingerprint) return false
+  const liveFingerprint = await computeTranscriptionFingerprint(row.parsed_notes)
+  return liveFingerprint === row.review_fingerprint
+}
+
+// Every score storage path in this app is namespaced by its uploader's
+// own user.id (`${user.id}/scores/...` — see NewRecordingModal.jsx and
+// UploadPieceModal.jsx), so this single check is what actually prevents
+// Task 2's named risks: User B can never name a path under User A's
+// prefix, so User B can never preview, review, or retrieve User A's
+// score_cache row by supplying its path/hash — the row is simply
+// unreachable from a request authenticated as User B. Shared by
+// preview-score and review-score (both only ever touch score_cache
+// through a path that has passed this check first).
+export function ownsScorePath(userId: string, path: unknown): boolean {
+  return typeof path === 'string' && path.startsWith(`${userId}/`)
 }
 
 // Mirrors analyze-performance's own score_cache-eligibility condition

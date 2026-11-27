@@ -2,7 +2,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
-import { currentReviewEngineVersion } from '../_shared/score-review-gate.ts'
+import { computeTranscriptionFingerprint, currentReviewEngineVersion, ownsScorePath } from '../_shared/score-review-gate.ts'
 
 // Score-review checkpoint, step 1: read the score fresh (same engine
 // analyze-performance's grading path will actually use) and render it as
@@ -14,6 +14,19 @@ import { currentReviewEngineVersion } from '../_shared/score-review-gate.ts'
 // Modal endpoint still bypasses them correctly if it ever is called with
 // one, since score_cache (and the gate that reads it) is keyed only on
 // scorePath; nothing here assumes the mime type client-side.
+//
+// Ownership (Task 2, "MEDIANT — Score Review: Final Predeployment
+// Corrections"): scorePath/scorePaths are always storage paths of the
+// shape `${user.id}/scores/...` (see NewRecordingModal.jsx/
+// UploadPieceModal.jsx) — EVERY score path is already namespaced by its
+// uploader's own user.id, so score_cache rows are inherently per-user;
+// there is no cross-user "shared by content hash" caching to protect
+// here (a correction to this file's own earlier comment, which claimed
+// otherwise). ownsPath below is still the thing that actually enforces
+// this: it's checked BEFORE scoreCacheKey is ever built, so a request
+// naming a path outside the caller's own prefix never reaches score_cache
+// at all. "Shared" caching here only ever means the SAME user reusing
+// their own prior upload of the same photo across multiple takes.
 serve(async (req: Request) => {
   const CORS = corsHeaders(req)
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
@@ -27,8 +40,7 @@ serve(async (req: Request) => {
   try {
     const { scorePath, scorePaths, instrument, startMeasure } = await req.json()
 
-    const ownsPath = (p: unknown): boolean =>
-      typeof p === 'string' && p.startsWith(`${user.id}/`)
+    const ownsPath = (p: unknown): boolean => ownsScorePath(user.id, p)
 
     const safeScorePaths: string[] = Array.isArray(scorePaths)
       ? scorePaths.filter((p): p is string => typeof p === 'string' && ownsPath(p))
@@ -93,18 +105,30 @@ serve(async (req: Request) => {
     const reviewStatus = result.review_status ?? (result.renderable ? 'pending' : 'rejected')
 
     // Persist the read + the (possibly automatic) review decision under
-    // the shared, content-hash-keyed cache — same table/key
-    // analysis-webhook already writes, so a later take submission for
-    // this exact score gets both the cache hit AND the review decision
-    // from one row. Auto-decided outcomes (MusicXML bypass, or a read
-    // that failed/couldn't render) are stamped reviewed_at now; a
-    // genuine "pending" leaves reviewed_at null until review-score sets it.
+    // this user's own score_cache row (see the ownership note above) —
+    // same table/key analysis-webhook already writes, so a later take
+    // submission for this exact score gets both the cache hit AND the
+    // review decision from one row. Auto-decided outcomes (MusicXML
+    // bypass, or a read that failed/couldn't render) are stamped
+    // reviewed_at now; a genuine "pending" leaves reviewed_at null until
+    // review-score sets it.
+    //
+    // 'approved' is only ever auto-set here for the MusicXML/MXL bypass
+    // (deterministic parse, Task 2's explicit exemption) — so it gets a
+    // real fingerprint of exactly what's being cached right now, the same
+    // way review-score computes one for a human approval. Without this,
+    // isScoreApprovedForGrading (which requires a non-null fingerprint)
+    // would never actually approve a bypassed score for grading.
     if (result.score && typeof result.score === 'object') {
+      const reviewFingerprint = reviewStatus === 'approved'
+        ? await computeTranscriptionFingerprint(result.score)
+        : null
       await admin.from('score_cache').upsert({
         score_path: scoreCacheKey,
         parsed_notes: result.score,
         review_status: reviewStatus,
         review_engine_version: reviewStatus === 'pending' ? null : currentReviewEngineVersion(Deno.env),
+        review_fingerprint: reviewFingerprint,
         reviewed_at: reviewStatus === 'pending' ? null : new Date().toISOString(),
       }, { onConflict: 'score_path' }).catch((e) =>
         console.warn('[preview-score] score_cache upsert failed:', e?.message))
@@ -117,6 +141,7 @@ serve(async (req: Request) => {
         parsed_notes: { measures: [], error: result.error ?? 'unrenderable' },
         review_status: 'rejected',
         review_engine_version: currentReviewEngineVersion(Deno.env),
+        review_fingerprint: null,
         reviewed_at: new Date().toISOString(),
       }, { onConflict: 'score_path' }).catch((e) =>
         console.warn('[preview-score] score_cache upsert (rejected) failed:', e?.message))

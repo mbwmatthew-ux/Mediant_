@@ -2,9 +2,10 @@
 // Zero network, zero cost — pure unit tests of the review-gate decision.
 // See "MEDIANT — Implement Score Verification Before Grading", Task 4.
 
-import { assertEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
+import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
-  currentReviewEngineVersion, isScoreApprovedForGrading, scoreNeedsReview,
+  computeTranscriptionFingerprint, currentReviewEngineVersion, isScoreApprovedForGrading,
+  ownsScorePath, scoreNeedsReview,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -12,39 +13,80 @@ function fakeEnv(vars: Record<string, string>): ScoreReviewEnv {
   return { get: (key: string) => vars[key] }
 }
 
-Deno.test('[1] an approved row at the current engine version is approved for grading', () => {
+const SCORE_A = { measures: [{ number: 1, notes: [{ pitch: 'C4', is_rest: false, beat: 1, duration_beats: 1 }] }] }
+const SCORE_B = { measures: [{ number: 1, notes: [{ pitch: 'D4', is_rest: false, beat: 1, duration_beats: 1 }] }] }
+
+async function approvedRow(parsedNotes: unknown, engineVersion = 'v1'): Promise<ScoreReviewRow> {
+  return {
+    review_status: 'approved',
+    review_engine_version: engineVersion,
+    review_fingerprint: await computeTranscriptionFingerprint(parsedNotes),
+    parsed_notes: parsedNotes,
+  }
+}
+
+Deno.test('[1] an approved row at the current engine version, fingerprint matching live content, is approved for grading', async () => {
   const env = fakeEnv({})
-  const row: ScoreReviewRow = { review_status: 'approved', review_engine_version: 'v1' }
-  assertEquals(isScoreApprovedForGrading(row, env), true)
+  const row = await approvedRow(SCORE_A)
+  assertEquals(await isScoreApprovedForGrading(row, env), true)
 })
 
-Deno.test('[3] an unreviewed (pending) score is never approved for grading', () => {
+Deno.test('[3] an unreviewed (pending) score is never approved for grading', async () => {
   const env = fakeEnv({})
-  const row: ScoreReviewRow = { review_status: 'pending', review_engine_version: null }
-  assertEquals(isScoreApprovedForGrading(row, env), false)
+  const row: ScoreReviewRow = { review_status: 'pending', review_engine_version: null, review_fingerprint: null, parsed_notes: SCORE_A }
+  assertEquals(await isScoreApprovedForGrading(row, env), false)
 })
 
-Deno.test('[3] no score_cache row at all (never previewed) is never approved for grading', () => {
+Deno.test('[3] no score_cache row at all (never previewed) is never approved for grading', async () => {
   const env = fakeEnv({})
-  assertEquals(isScoreApprovedForGrading(null, env), false)
+  assertEquals(await isScoreApprovedForGrading(null, env), false)
 })
 
-Deno.test('[2] a rejected score is never approved for grading', () => {
+Deno.test('[2] a rejected score is never approved for grading', async () => {
   const env = fakeEnv({})
-  const row: ScoreReviewRow = { review_status: 'rejected', review_engine_version: 'v1' }
-  assertEquals(isScoreApprovedForGrading(row, env), false)
+  const row: ScoreReviewRow = { review_status: 'rejected', review_engine_version: 'v1', review_fingerprint: null, parsed_notes: SCORE_A }
+  assertEquals(await isScoreApprovedForGrading(row, env), false)
 })
 
-Deno.test('[4] an approved score at the SAME engine version is approved again without re-review', () => {
+Deno.test('[4] an approved score at the SAME engine version is approved again without re-review', async () => {
   const env = fakeEnv({ MEDIANT_SCORE_REVIEW_ENGINE_VERSION: 'page-omr-2026-11' })
-  const row: ScoreReviewRow = { review_status: 'approved', review_engine_version: 'page-omr-2026-11' }
-  assertEquals(isScoreApprovedForGrading(row, env), true)
+  const row = await approvedRow(SCORE_A, 'page-omr-2026-11')
+  assertEquals(await isScoreApprovedForGrading(row, env), true)
 })
 
-Deno.test('[5] an approved score at a DIFFERENT (changed) engine version requires review again', () => {
+Deno.test('[5] an approved score at a DIFFERENT (changed) engine version requires review again', async () => {
   const env = fakeEnv({ MEDIANT_SCORE_REVIEW_ENGINE_VERSION: 'page-omr-2027-01' })
-  const row: ScoreReviewRow = { review_status: 'approved', review_engine_version: 'page-omr-2026-11' }
-  assertEquals(isScoreApprovedForGrading(row, env), false)
+  const row = await approvedRow(SCORE_A, 'page-omr-2026-11')
+  assertEquals(await isScoreApprovedForGrading(row, env), false)
+})
+
+Deno.test('[Task1-1] computeTranscriptionFingerprint is deterministic for the same content', async () => {
+  assertEquals(await computeTranscriptionFingerprint(SCORE_A), await computeTranscriptionFingerprint(SCORE_A))
+})
+
+Deno.test('[Task1-1] computeTranscriptionFingerprint differs for different content', async () => {
+  assertNotEquals(await computeTranscriptionFingerprint(SCORE_A), await computeTranscriptionFingerprint(SCORE_B))
+})
+
+Deno.test('[Task1-1] fingerprint is stable across key order (object key order never changes the hash)', async () => {
+  const reordered = { measures: [{ notes: [{ duration_beats: 1, beat: 1, is_rest: false, pitch: 'C4' }], number: 1 }] }
+  assertEquals(await computeTranscriptionFingerprint(SCORE_A), await computeTranscriptionFingerprint(reordered))
+})
+
+Deno.test('[Task1-2] an approved row whose parsed_notes changed since approval (e.g. analysis-webhook overwrote it) fails the fingerprint check and requires review again', async () => {
+  const env = fakeEnv({})
+  const row = await approvedRow(SCORE_A)
+  // Simulate exactly analysis-webhook's own real-world write: parsed_notes
+  // changes, review_status/engine_version/fingerprint do not (that upsert
+  // never touches them).
+  const mutated: ScoreReviewRow = { ...row!, parsed_notes: SCORE_B }
+  assertEquals(await isScoreApprovedForGrading(mutated, env), false)
+})
+
+Deno.test('[Task1-2] an approved row with no fingerprint stored at all is never approved (defends against a pre-fingerprint legacy row)', async () => {
+  const env = fakeEnv({})
+  const row: ScoreReviewRow = { review_status: 'approved', review_engine_version: 'v1', review_fingerprint: null, parsed_notes: SCORE_A }
+  assertEquals(await isScoreApprovedForGrading(row, env), false)
 })
 
 Deno.test('currentReviewEngineVersion defaults to "v1" when unconfigured', () => {
@@ -66,4 +108,24 @@ Deno.test('scoreNeedsReview is true for image and PDF scores', () => {
   assertEquals(scoreNeedsReview('image/jpeg'), true)
   assertEquals(scoreNeedsReview('image/png'), true)
   assertEquals(scoreNeedsReview('application/pdf'), true)
+})
+
+Deno.test("[Task2-3] a user owns their own score path", () => {
+  assertEquals(ownsScorePath('user-a', 'user-a/scores/abc123-piece.jpg'), true)
+})
+
+Deno.test("[Task2-3] a user does NOT own another user's score path by supplying it directly", () => {
+  assertEquals(ownsScorePath('user-b', 'user-a/scores/abc123-piece.jpg'), false)
+})
+
+Deno.test("[Task2-3] a user cannot claim ownership via a crafted prefix match (user-ab vs user-a)", () => {
+  // 'user-ab/...' does NOT start with 'user-a/' (the slash matters) --
+  // guards against a naive substring check being fooled by a similar id.
+  assertEquals(ownsScorePath('user-a', 'user-ab/scores/abc123-piece.jpg'), false)
+})
+
+Deno.test('[Task2-3] a non-string path is never owned by anyone', () => {
+  assertEquals(ownsScorePath('user-a', null), false)
+  assertEquals(ownsScorePath('user-a', undefined), false)
+  assertEquals(ownsScorePath('user-a', 123), false)
 })

@@ -1,7 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
-import { currentReviewEngineVersion } from '../_shared/score-review-gate.ts'
+import { computeTranscriptionFingerprint, currentReviewEngineVersion, ownsScorePath } from '../_shared/score-review-gate.ts'
 
 // Score-review checkpoint, step 2: records the student's own explicit
 // decision about the notation preview-score just showed them. See
@@ -28,8 +28,7 @@ serve(async (req: Request) => {
       })
     }
 
-    const ownsPath = (p: unknown): boolean =>
-      typeof p === 'string' && p.startsWith(`${user.id}/`)
+    const ownsPath = (p: unknown): boolean => ownsScorePath(user.id, p)
 
     const safeScorePaths: string[] = Array.isArray(scorePaths)
       ? scorePaths.filter((p): p is string => typeof p === 'string' && ownsPath(p))
@@ -75,9 +74,23 @@ serve(async (req: Request) => {
       })
     }
 
+    // Bind the decision to a fingerprint of the EXACT transcription the
+    // student was just shown (row.parsed_notes, read above in the same
+    // request — not re-fetched). If anything later overwrites
+    // parsed_notes for this score_path (most concretely: analysis-webhook's
+    // own pre-existing score_cache upsert on a cache miss, which touches
+    // only parsed_notes and never review_status), the fingerprint stored
+    // here will no longer match what's actually cached, and
+    // isScoreApprovedForGrading will correctly refuse to treat the new,
+    // never-reviewed content as approved.
+    const reviewFingerprint = decision === 'approved'
+      ? await computeTranscriptionFingerprint(row.parsed_notes)
+      : null
+
     const { error: updateErr } = await admin.from('score_cache').update({
       review_status: decision,
       review_engine_version: currentReviewEngineVersion(Deno.env),
+      review_fingerprint: reviewFingerprint,
       reviewed_at: new Date().toISOString(),
     }).eq('score_path', scoreCacheKey)
 

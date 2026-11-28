@@ -30,10 +30,46 @@ ground-truth-backed regression fixtures (synthetic cello, real trumpet
 photo) — see the "MEDIANT -- Test a Better Sheet-Music Reader" round's
 report. Net result: copista recovers real content where page-omr
 collapses entirely and fixes a known rhythm-segmentation defect, but is
-NOT a universal fix (it reproduces one of page-omr's own failures on the
-trumpet photo's opening, and shows a possible measure-merging issue on a
-complex ending) -- this is why it ships gated OFF by default, behind the
-same human score-review checkpoint every engine already goes through.
+NOT a universal fix -- this is why it ships gated OFF by default, behind
+the same human score-review checkpoint every engine already goes through.
+
+Confirmed root causes (independently re-verified against the real printed
+scores, not just cross-model agreement, in the "MEDIANT -- Finish Copista
+Accuracy Validation" round):
+
+- Measure-merging / barline under-detection. Confirmed on TWO independent
+  fixtures, not an ending-specific quirk: the cello fixture's measure 12
+  and the trumpet fixture's measure 1 are each a single MusicXML <measure>
+  containing several real measures' worth of notes with an impossible
+  total duration (e.g. the cello's "measure 12" sums to ~9 beats of 4/4
+  material; the trumpet's "measure 1" is two real 3/4 measures of a tied
+  F5 half note merged into one). On the cello page this also causes real
+  content loss: the real printed page continues cleanly to at least
+  measure 19, but copista's output stops at measure 12. Not fixable on our
+  side — the raw MusicXML copista emits genuinely only contains one
+  <measure> element for the merged span; nothing downstream can recover
+  the missing boundary.
+
+- The trumpet's "repeated F5" is NOT a pitch-recognition defect. Verified
+  by pixel-level staff-position measurement against the real photo: the
+  three real measures before rehearsal 38 are a genuine tied/repeated F5
+  figure in the printed part. Copista's pitches there are correct; the
+  only defect is the measure-merge above (two of those real measures
+  landing in one output <measure>).
+
+- Home Alone's "53 vs 58 measures" gap is a copista measure-undercount,
+  not a parse_musicxml/music21 expansion bug. The raw MusicXML copista
+  produced for this page was inspected directly: the page's printed
+  8-measure rest (preceding rehearsal "9") is represented by only TWO
+  <measure> elements (one explicit whole rest, one bare <forward> with no
+  note at all) — 6 real rest-measures are simply absent from the file,
+  with no multi-rest marker or other metadata encoding how many measures
+  they should have been. There is nothing in the XML for our parser to
+  expand; this is a copista-side segmentation miss. The content copista
+  DOES recover from measure 9 onward (the region page-omr fabricated as a
+  23-measure rest) was independently confirmed against the real
+  photographed page: genuine notes exist there, matching copista's
+  recovered rhythm pattern measure-for-measure.
 """
 from __future__ import annotations
 

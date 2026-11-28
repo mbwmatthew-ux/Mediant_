@@ -147,11 +147,20 @@ if _STAGING_BUILD_SCORE_ENGINE:
     image = (
         image
         .apt_install(
-            # Needed for `pip install git+https://...` below (page-omr).
-            # Found live on the first staging deploy attempt:
-            # debian_slim has no git by default, confirmed by the exact
-            # build failure ("Cannot find command 'git'"), not guessed.
+            # Needed for `pip install git+https://...` below (page-omr) and
+            # `git clone` (copista-28m/copisteria). Found live on the first
+            # staging deploy attempt: debian_slim has no git by default,
+            # confirmed by the exact build failure ("Cannot find command
+            # 'git'"), not guessed.
             "git",
+            # poppler-utils: copisteria's own PDF input path (--pdf) shells
+            # out to pdftoppm/pdfimages. Not used by this adapter's current
+            # per-page-image invocation (copista_adapter.py converts PDF
+            # pages via pymupdf instead, matching page_omr_adapter's own
+            # _bytes_to_image), but declared here per copisteria's own
+            # documented system dependency rather than silently relying on
+            # an undeclared transitive need.
+            "poppler-utils",
         )
         .run_commands(
             # page-omr (modal_worker/page_omr_adapter.py) — staging-only
@@ -234,6 +243,42 @@ if _STAGING_BUILD_SCORE_ENGINE:
             # dependency.
             "python3 -c \"from huggingface_hub import snapshot_download; "
             "snapshot_download('tobiashornbogen/page-omr-a1-kern')\"",
+            # copista-28m / copisteria (modal_worker/copista_adapter.py) —
+            # a SECOND experimental, staging-only alternate score-reading
+            # engine, selected via MEDIANT_SCORE_ENGINE=copista (same flag
+            # as page-omr above, different value). copisteria requires
+            # Python 3.12 — this image's base is 3.11 — and declares its
+            # own unpinned numpy/torch/torchvision/opencv-python, so it
+            # goes in its own venv exactly like Basic Pitch's
+            # /opt/mediant-bp below (a separate interpreter, not a shared
+            # install), for the same already-proven reason: this image has
+            # three separate documented incidents of a shared-environment
+            # install silently breaking an unrelated package (anthropic
+            # SDK, torchvision ABI, transformers Dinov2 — see this block's
+            # own comments above). `uv` (not a plain `python3 -m venv`,
+            # which would only ever give back THIS image's own 3.11) is
+            # what provisions the actual 3.12 interpreter — Debian
+            # bookworm's default apt repos carry no python3.12 package to
+            # install one from, and uv downloads a standalone build itself.
+            "pip install uv",
+            "uv venv --python 3.12 /opt/mediant-copista",
+            "uv pip install --python /opt/mediant-copista/bin/python3.12 "
+            "torch torchvision --index-url https://download.pytorch.org/whl/cpu",
+            "uv pip install --python /opt/mediant-copista/bin/python3.12 "
+            "numpy pillow scipy opencv-python-headless",
+            "git clone https://github.com/kobimusic/copisteria /opt/copisteria",
+            "uv pip install --python /opt/mediant-copista/bin/python3.12 -e /opt/copisteria",
+            # Weights only (*.pt) — matches copisteria's own documented
+            # `hf download ... --include "*.pt" --local-dir models`,
+            # reusing huggingface_hub (already installed above, as a
+            # page-omr dependency) rather than the `hf` CLI. models/ sits
+            # inside the cloned repo because copisteria's own pipeline
+            # looks for it relative to the repository root (its README),
+            # not relative to whatever directory a caller happens to run
+            # from.
+            "python3 -c \"from huggingface_hub import snapshot_download; "
+            "snapshot_download('kobimusic/copista-28m', local_dir='/opt/copisteria/models', "
+            "allow_patterns=['*.pt'])\"",
         )
         .env({"MEDIANT_SCORE_ENGINE": _STAGING_BUILD_SCORE_ENGINE})
     )
@@ -308,24 +353,29 @@ if _STAGING_BUILD_ANALYSIS_V2:
               "MEDIANT_ANALYSIS_V2_ENABLED": "1"})
     )
 
-# page_omr_adapter.py, basic_pitch_runner.py, and score_practice_analysis.py
-# are sibling modules (not pip packages), so they need an explicit add —
-# `modal deploy modal_worker/worker.py` does not auto-mount sibling files in
-# this Modal client version. basic_pitch_runner is mounted unconditionally
-# (it's a 2-constant module with no heavy imports — see its own docstring)
-# so `from basic_pitch_runner import BP_PY, BP_SCRIPT` inside
-# _run_analysis_v2 never fails on ModuleNotFoundError even when
-# MEDIANT_BUILD_ANALYSIS_V2 was unset for this particular build;
-# os.path.exists(BP_PY) still gates actual execution. score_practice_analysis
-# runs unconditionally in the real V1 path (see analyze_score_for_practice
-# call sites) and was missing from this list — confirmed via a live canary
+# page_omr_adapter.py, copista_adapter.py, basic_pitch_runner.py, and
+# score_practice_analysis.py are sibling modules (not pip packages), so
+# they need an explicit add — `modal deploy modal_worker/worker.py` does
+# not auto-mount sibling files in this Modal client version. Each of
+# page_omr_adapter/copista_adapter/basic_pitch_runner is mounted
+# unconditionally (each is a small module with no heavy top-level imports
+# — see their own docstrings; the heavy work happens behind a lazy
+# model-load or a subprocess into an isolated venv, not at import time) so
+# their respective `from ... import ...` call sites never fail on
+# ModuleNotFoundError even when this particular build didn't bake that
+# engine's venv/checkpoint; each adapter's own existence/path check still
+# gates actual execution (run_copista_page's os.path.exists on the copista
+# venv, basic_pitch_runner's BP_PY check). score_practice_analysis runs
+# unconditionally in the real V1 path (see analyze_score_for_practice call
+# sites) and was missing from this list once — confirmed via a live canary
 # deploy's pipeline_debug ("score_practice: FAILED No module named
 # 'score_practice_analysis'"), not merely suspected.
 # Added last (after the conditional .env above) so neither adapter module's
 # import is affected by image-layer caching, and so no build step ever
 # follows a local add.
 image = image.add_local_python_source(
-    "page_omr_adapter", "basic_pitch_runner", "alignment_helpers", "score_practice_analysis"
+    "page_omr_adapter", "copista_adapter", "basic_pitch_runner",
+    "alignment_helpers", "score_practice_analysis",
 )
 
 # ── Per-analysis paid-call budget (P0 cost-control fix, 2026-11-26) ───────────
@@ -2045,6 +2095,95 @@ def parse_score_document(score_bytes: bytes, start_measure: int, instrument: str
             return {"error": "MXL archive had no MusicXML payload", "measures": [], "source": "music21"}
         score_bytes = extracted
     return parse_musicxml(score_bytes, start_measure, instrument)
+
+
+def score_pages_with_copista(pages: list[tuple[bytes, str]], start_measure: int, instrument: str = "") -> dict:
+    """
+    EXPERIMENTAL alternate score-reading engine (see copista_adapter.py's
+    docstring for what it is and the comparison it's built on). Mirrors
+    page_omr_adapter.score_pages_with_page_omr's contract and return shape
+    exactly — same "measures"/"source"/"error"/"partial_error"/
+    "failed_pages" fields — so every downstream consumer (score-review,
+    score_cache, DTW eligibility, the reference-audio provenance gate)
+    treats a copista-sourced score exactly like any other vision-read
+    score, without any special-casing.
+
+    Lives here (not in copista_adapter.py) specifically to reuse
+    parse_musicxml's existing, already-tested MusicXML-to-canonical-shape
+    conversion (instrument-part matching, key/time-signature/tempo/wedge/
+    repeat extraction) directly — copista_adapter.py cannot import this
+    module's parse_musicxml without a circular import (this module
+    imports copista_adapter), so the reuse happens on this side instead.
+
+    parse_musicxml always sets "source": "music21" and numbers measures
+    from the MusicXML's own embedded numbers — both are wrong for this
+    caller (every per-page copista document starts its own internal
+    numbering at 1, with no knowledge of earlier pages), so both are
+    overridden here, the same way score_pages_with_page_omr renumbers
+    kern_to_measures' per-page output sequentially from start_measure.
+    """
+    from copista_adapter import run_copista_page
+
+    all_measures: list[dict] = []
+    next_number = start_measure
+    page_errors: list[str] = []
+    failed_pages: list[int] = []
+    key_signature = None
+    time_signature = None
+    tempo_marking = None
+
+    for page_idx, (page_bytes, mime) in enumerate(pages, start=1):
+        musicxml_bytes, err = run_copista_page(page_bytes, mime)
+        if err:
+            page_errors.append(f"page {page_idx}: {err}")
+            failed_pages.append(page_idx)
+            continue
+
+        res = parse_musicxml(musicxml_bytes, next_number, instrument)
+        if res.get("error") or not res.get("measures"):
+            page_errors.append(f"page {page_idx}: unparseable copista output "
+                                f"({res.get('error') or 'zero measures'})")
+            failed_pages.append(page_idx)
+            continue
+
+        if key_signature is None:
+            key_signature = res.get("key_signature")
+        if time_signature is None:
+            time_signature = res.get("time_signature")
+        if tempo_marking is None:
+            tempo_marking = res.get("tempo_marking")
+
+        for m in res["measures"]:
+            m["number"] = next_number
+            m["page"] = page_idx
+            next_number += 1
+        all_measures.extend(res["measures"])
+
+    if not all_measures:
+        # No "source" key on a total failure — matches
+        # score_pages_with_page_omr's own convention exactly (see
+        # _PAGE_OMR_SOURCE's docstring above): a failed read is never
+        # attributed to the engine that failed to produce it, since
+        # nothing downstream should ever treat this dict as a cached
+        # "copista" result (score_cache_matches_engine/
+        # is_vision_sourced_score both key off "source").
+        return {
+            "measures": [], "key_signature": None,
+            "time_signature": None, "tempo_marking": None,
+            "error": ("copista could not read any page: " + "; ".join(page_errors))
+                     if page_errors else "copista returned no measures",
+            "failed_pages": failed_pages,
+        }
+
+    result = {
+        "measures": all_measures, "source": "copista",
+        "key_signature": key_signature, "time_signature": time_signature,
+        "tempo_marking": tempo_marking,
+        "failed_pages": failed_pages,
+    }
+    if page_errors:
+        result["partial_error"] = "; ".join(page_errors)
+    return result
 
 
 def score_dict_to_musicxml(score: dict) -> str | None:
@@ -6210,39 +6349,50 @@ def _align_audiveris_measures(claude_numbers_by_row: dict[tuple[int, int], list[
     return aligned
 
 
-# Page-omr source values — "page_omr" (success) only; a failed page-omr read
-# never sets "source" at all (see page_omr_adapter.score_pages_with_page_omr's
+# Page-omr/copista source values — the only value either adapter's success
+# path ever sets ("page_omr"/"copista"); a failed read never sets "source"
+# at all (see score_pages_with_page_omr's and score_pages_with_copista's
 # error-path returns), so there is nothing else to name here.
 _PAGE_OMR_SOURCE = "page_omr"
+_COPISTA_SOURCE = "copista"
+_VISUAL_ENGINE_SOURCES = (_PAGE_OMR_SOURCE, _COPISTA_SOURCE)
 
 
-def score_cache_matches_engine(cached_score_notes: dict, using_page_omr: bool) -> bool:
+def score_cache_matches_engine(cached_score_notes: dict, score_engine: str) -> bool:
     """
     True when a score_cache hit was produced by the CURRENTLY selected
-    engine, False when it was produced by the other one.
+    engine, False when it was produced by a different one.
 
     score_cache is keyed only by the photo's content hash (score_path),
     shared across whichever engine last wrote it — switching
     MEDIANT_SCORE_ENGINE does not change that key, so without this check a
-    cache hit could silently serve the other engine's result regardless of
-    which one is currently selected. See _score_pipeline's cache
+    cache hit could silently serve a different engine's result regardless
+    of which one is currently selected. See _score_pipeline's cache
     short-circuit (its only call site) for the full reasoning.
+
+    score_engine is the raw MEDIANT_SCORE_ENGINE value ("page_omr",
+    "copista", or "" for the default Claude/music21 path) — not a boolean,
+    so a third engine never has to be threaded through as a second flag.
     """
-    cached_is_page_omr = cached_score_notes.get("source") == _PAGE_OMR_SOURCE
-    return cached_is_page_omr == using_page_omr
+    cached_source = cached_score_notes.get("source")
+    if score_engine in _VISUAL_ENGINE_SOURCES:
+        return cached_source == score_engine
+    # Default path: a cache row from either experimental visual engine must
+    # never be silently served when neither is currently selected.
+    return cached_source not in _VISUAL_ENGINE_SOURCES
 
 
 def is_vision_sourced_score(score_source: str) -> bool:
     """
     True for any photo-read (not deterministic MusicXML-parsed) score
-    source — "claude_vision"/"claude_vision_partial" or the staging
-    "page_omr" engine. Used to gate score-DTW alignment eligibility (see
-    its call site) and the reference-audio provenance gate (its other call
-    site) identically for both engines: page-omr is a real photo-read model
-    with a measured, non-zero error rate, same risk class as Claude vision,
-    not the deterministic-parse risk class music21 is.
+    source — "claude_vision"/"claude_vision_partial" or either staging
+    engine ("page_omr", "copista"). Used to gate score-DTW alignment
+    eligibility (see its call site) and the reference-audio provenance
+    gate (its other call site) identically for all of them: each is a real
+    photo-read model with a measured, non-zero error rate, same risk class
+    as Claude vision, not the deterministic-parse risk class music21 is.
     """
-    return score_source.startswith("claude_vision") or score_source == _PAGE_OMR_SOURCE
+    return score_source.startswith("claude_vision") or score_source in _VISUAL_ENGINE_SOURCES
 
 
 def read_score_notes_claude(
@@ -7099,13 +7249,14 @@ def read_score_notes_for_review(
     Reads already-downloaded score page(s) for the score-review checkpoint
     (see "MEDIANT — Implement Score Verification Before Grading"), using
     the SAME engine selection run_full_analysis's own _score_pipeline uses
-    (MEDIANT_SCORE_ENGINE=page_omr when set, Claude vision otherwise) —
-    unlike read_score_notes_for_reference_audio (Claude-only), this one
-    must match whatever grading will actually use, or the student would be
-    reviewing a different transcription than the one they're approving
-    for grading. Pages are passed in already downloaded/orientation-
-    normalized (the caller already does this for the download-once contract
-    this shares with run_full_analysis) rather than re-downloaded here.
+    (MEDIANT_SCORE_ENGINE=page_omr/copista when set, Claude vision
+    otherwise) — unlike read_score_notes_for_reference_audio (Claude-only),
+    this one must match whatever grading will actually use, or the student
+    would be reviewing a different transcription than the one they're
+    approving for grading. Pages are passed in already downloaded/
+    orientation-normalized (the caller already does this for the
+    download-once contract this shares with run_full_analysis) rather than
+    re-downloaded here.
 
     Returns the same shape every other score reader returns: a dict with
     "measures" (possibly empty) and optionally "error". Never raises.
@@ -7118,9 +7269,12 @@ def read_score_notes_for_review(
         return parse_score_document(pages[0][0], start_measure, instrument)
     if kind == "visual":
         import os
-        if (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower() == "page_omr":
+        score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower()
+        if score_engine == "page_omr":
             from page_omr_adapter import score_pages_with_page_omr
             return score_pages_with_page_omr(pages, start_measure)
+        if score_engine == "copista":
+            return score_pages_with_copista(pages, start_measure, instrument)
         if not anthropic_api_key:
             return {"measures": [], "error": "vision reading not configured"}
         return read_score_notes_claude(pages, start_measure, instrument, "4/4", anthropic_api_key, budget=budget)
@@ -11357,6 +11511,7 @@ def run_full_analysis(payload: dict) -> None:
             import os
             score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower()
             using_page_omr = score_engine == "page_omr"
+            using_copista = score_engine == "copista"
 
             # Cache short-circuit BEFORE any download. cached_score_notes is only ever
             # populated for visual (pdf/image) scores — see the analyze-performance edge
@@ -11373,16 +11528,17 @@ def run_full_analysis(payload: dict) -> None:
             # last wrote it — toggling MEDIANT_SCORE_ENGINE does not change that key.
             # A cache row is only trusted here when its own "source" field agrees
             # with the engine currently selected (page-omr's adapter always sets
-            # "source": "page_omr"; every existing source value — "claude_vision",
-            # "claude_vision_partial", "music21" — is what "not using page-omr"
-            # means). A mismatch re-downloads and re-reads fresh with the CURRENT
-            # engine rather than silently serving the other engine's cached result.
+            # "source": "page_omr", copista's always sets "source": "copista";
+            # every existing source value — "claude_vision", "claude_vision_partial",
+            # "music21" — is what "not using either experimental engine" means). A
+            # mismatch re-downloads and re-reads fresh with the CURRENT engine
+            # rather than silently serving a different engine's cached result.
             if cached_score_notes and cached_score_notes.get("measures"):
-                if score_cache_matches_engine(cached_score_notes, using_page_omr):
+                if score_cache_matches_engine(cached_score_notes, score_engine):
                     return cached_score_notes, ps_notes, _pages_covered(cached_score_notes)
                 print(f"[run_full_analysis] score_cache hit ignored — cached source="
                       f"{cached_score_notes.get('source')!r} does not match selected "
-                      f"engine (page_omr={using_page_omr}); re-reading fresh")
+                      f"engine ({score_engine!r}); re-reading fresh")
 
             # Download every uploaded page, in order. Task 1 signs the full ordered set
             # as score_urls; a legacy client (or a run where signing some pages failed)
@@ -11430,6 +11586,18 @@ def run_full_analysis(payload: dict) -> None:
                 # claude_vision branches above/below.
                 from page_omr_adapter import score_pages_with_page_omr
                 res = score_pages_with_page_omr(pages, start_measure)
+                if res.get("measures"):
+                    s = res
+                    ps_notes = res
+                elif res.get("error"):
+                    s = {**s, "error": res["error"]}
+            elif kind == "visual" and using_copista:
+                # Experimental engine — same posture as the page-omr branch above:
+                # no Claude fallback chained on failure, so a copista failure
+                # surfaces as a structured error rather than silently blending
+                # with the default path. See copista_adapter.py's docstring for
+                # what this engine is and the comparison it's built on.
+                res = score_pages_with_copista(pages, start_measure, instrument)
                 if res.get("measures"):
                     s = res
                     ps_notes = res
@@ -12448,6 +12616,39 @@ def staging_score_page_omr(page_b64: str, mime: str, start_measure: int = 1) -> 
         "elapsed_sec": round(elapsed, 2),
         "peak_rss_mb": round(peak_rss_kb / 1024.0, 1),  # Linux: ru_maxrss is KB
     }
+
+
+@app.function(image=image, timeout=600, memory=4096, cpu=2.0, max_containers=2, min_containers=0)
+def staging_score_copista(pages_b64: list[dict], start_measure: int = 1) -> dict:
+    """
+    STAGING-ONLY verification utility for the copista-28m/copisteria
+    engine, mirroring staging_score_page_omr exactly (same no-endpoint,
+    no-credential, bypass-run_full_analysis posture — see that function's
+    docstring for the full reasoning). Calls score_pages_with_copista
+    directly, the same way _score_pipeline/read_score_notes_for_review do.
+
+    Takes a LIST of independent single-page test cases (each
+    {"label": str, "page_b64": str, "mime": str}), each scored as its own
+    isolated one-page call (not concatenated as a multi-page piece), so
+    several real fixtures can be verified in one container invocation —
+    one cold start/build, not one per fixture — per the "avoid repeated
+    build cycles" constraint this utility was built under.
+    """
+    import base64
+    import resource
+    import time
+
+    results = {}
+    for case in pages_b64:
+        label = case["label"]
+        page_bytes = base64.b64decode(case["page_b64"])
+        t0 = time.time()
+        result = score_pages_with_copista([(page_bytes, case["mime"])], start_measure)
+        elapsed = time.time() - t0
+        results[label] = {"result": result, "elapsed_sec": round(elapsed, 2)}
+
+    peak_rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return {"cases": results, "peak_rss_mb": round(peak_rss_kb / 1024.0, 1)}
 
 
 @app.local_entrypoint()

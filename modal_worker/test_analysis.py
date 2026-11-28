@@ -7212,37 +7212,54 @@ def test_score_cache_matches_engine():
           "by the photo's content hash, shared across whichever engine last "
           "wrote it — switching MEDIANT_SCORE_ENGINE does not change that "
           "key, so this is the only thing standing between a flag flip and "
-          "silently serving the other engine's stale result.")
+          "silently serving a different engine's stale result. Takes the "
+          "raw MEDIANT_SCORE_ENGINE string now (not a page-omr-only "
+          "boolean), so a third engine (copista) never needs its own "
+          "parallel flag threaded through every call site.")
     page_omr_row = {"source": "page_omr", "measures": [{"number": 1, "notes": []}]}
+    copista_row = {"source": "copista", "measures": [{"number": 1, "notes": []}]}
     claude_row = {"source": "claude_vision", "measures": [{"number": 1, "notes": []}]}
     musicxml_row = {"source": "music21", "measures": [{"number": 1, "notes": []}]}
 
     check("page-omr row matches when page-omr is selected",
-          w.score_cache_matches_engine(page_omr_row, True) is True)
-    check("page-omr row does NOT match when Claude is selected",
-          w.score_cache_matches_engine(page_omr_row, False) is False)
+          w.score_cache_matches_engine(page_omr_row, "page_omr") is True)
+    check("page-omr row does NOT match when Claude (default) is selected",
+          w.score_cache_matches_engine(page_omr_row, "") is False)
+    check("page-omr row does NOT match when copista is selected",
+          w.score_cache_matches_engine(page_omr_row, "copista") is False)
+    check("copista row matches when copista is selected",
+          w.score_cache_matches_engine(copista_row, "copista") is True)
+    check("copista row does NOT match when page-omr is selected",
+          w.score_cache_matches_engine(copista_row, "page_omr") is False)
+    check("copista row does NOT match when Claude (default) is selected",
+          w.score_cache_matches_engine(copista_row, "") is False)
     check("claude_vision row does NOT match when page-omr is selected",
-          w.score_cache_matches_engine(claude_row, True) is False)
+          w.score_cache_matches_engine(claude_row, "page_omr") is False)
+    check("claude_vision row does NOT match when copista is selected",
+          w.score_cache_matches_engine(claude_row, "copista") is False)
     check("claude_vision row matches when Claude is selected (default)",
-          w.score_cache_matches_engine(claude_row, False) is True)
-    check("music21 row matches when Claude is selected (default) — never page-omr-sourced",
-          w.score_cache_matches_engine(musicxml_row, False) is True)
+          w.score_cache_matches_engine(claude_row, "") is True)
+    check("music21 row matches when Claude is selected (default) — never vision-engine-sourced",
+          w.score_cache_matches_engine(musicxml_row, "") is True)
 
 
 def test_is_vision_sourced_score():
-    print("\n[196] is_vision_sourced_score: page-omr is a photo-read engine "
-          "with a real, measured error rate, same risk class as Claude "
-          "vision — it must be treated as 'vision-sourced' by both call "
-          "sites that check this (score-DTW eligibility and the "
-          "reference-audio provenance gate), or page-omr-sourced takes "
-          "would silently regress to beat-grid alignment / be treated as "
-          "unconditionally trusted, with no error either way.")
+    print("\n[196] is_vision_sourced_score: page-omr and copista are both "
+          "photo-read engines with a real, measured error rate, same risk "
+          "class as Claude vision — each must be treated as "
+          "'vision-sourced' by both call sites that check this (score-DTW "
+          "eligibility and the reference-audio provenance gate), or a "
+          "take sourced from either would silently regress to beat-grid "
+          "alignment / be treated as unconditionally trusted, with no "
+          "error either way.")
     check("claude_vision counts as vision-sourced",
           w.is_vision_sourced_score("claude_vision") is True)
     check("claude_vision_partial counts as vision-sourced",
           w.is_vision_sourced_score("claude_vision_partial") is True)
     check("page_omr counts as vision-sourced",
           w.is_vision_sourced_score("page_omr") is True)
+    check("copista counts as vision-sourced",
+          w.is_vision_sourced_score("copista") is True)
     check("music21 (deterministic parse) does NOT count as vision-sourced",
           w.is_vision_sourced_score("music21") is False)
     check("empty source does NOT count as vision-sourced",

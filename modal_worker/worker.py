@@ -2002,6 +2002,18 @@ def parse_musicxml(score_bytes: bytes, start_measure: int, instrument: str = "")
                         "pitch": None,
                         "is_rest": True,
                         "beat": float(el.beat),
+                        # Monotonic offset from the measure's start, in
+                        # quarterLengths — unlike "beat" (which wraps back
+                        # to 1 once content runs past the declared time
+                        # signature's own beat count, music21's normal
+                        # behavior for an overfull measure), "offset" keeps
+                        # counting up. score_pages_with_copista's
+                        # measure-overflow check needs this to correctly
+                        # measure how much TIME a measure's content spans
+                        # (not inflated by simultaneous chord tones or
+                        # multi-voice writing, which "beat" alone can't
+                        # distinguish from sequential, merged content).
+                        "offset": float(el.offset),
                         "duration_beats": float(el.duration.quarterLength),
                         "articulation": None,
                         "dynamic": cur_dynamic,
@@ -2027,6 +2039,7 @@ def parse_musicxml(score_bytes: bytes, start_measure: int, instrument: str = "")
                     notes_out.append({
                         "pitch": el.pitch.nameWithOctave,
                         "beat": float(el.beat),
+                        "offset": float(el.offset),
                         "duration_beats": float(el.duration.quarterLength),
                         "articulation": artic,
                         # The prevailing marking, carried forward until the next
@@ -2040,6 +2053,7 @@ def parse_musicxml(score_bytes: bytes, start_measure: int, instrument: str = "")
                         notes_out.append({
                             "pitch": n.pitch.nameWithOctave,
                             "beat": float(el.beat),
+                            "offset": float(el.offset),
                             "duration_beats": float(el.duration.quarterLength),
                             "articulation": None,
                             "dynamic": cur_dynamic,
@@ -2125,19 +2139,44 @@ _MEASURE_OVERFLOW_TOLERANCE = 1.5
 
 
 def _measure_overflows_time_signature(measure: dict) -> bool:
-    """True when a measure's notes/rests sum to more than its own time
-    signature can hold — copista's confirmed barline-detection failure
-    (two or more real measures merged into one MusicXML <measure>, found
-    independently on the cello and trumpet fixtures in "MEDIANT -- Fix
-    Copista's Measure-Boundary Errors"). Deliberately one-sided: a measure
-    that falls SHORT of its time signature (a pickup, or a piece's final
-    incomplete measure) is never flagged — those are legitimate and common.
-    Tuplets never cause a false positive either: music21's
-    duration.quarterLength already reflects a tuplet's actual performed
-    duration (not its written note value), so a correctly notated tuplet
-    group sums to exactly the measure's normal capacity, same as any other
-    measure. Returns False (not flagged) when the measure carries no
-    parseable time signature — nothing to check against."""
+    """True when a measure's notated content SPANS more time than its own
+    time signature can hold — copista's confirmed barline-detection
+    failure (two or more real measures merged into one MusicXML <measure>,
+    found independently on the cello and trumpet fixtures in "MEDIANT --
+    Fix Copista's Measure-Boundary Errors").
+
+    Measured as a SPAN (latest note-end minus earliest note-start, using
+    "offset" — monotonic from the measure's start — not "beat", which
+    music21 wraps back to 1 once content runs past the declared meter, so
+    a wraparound can't hide a real overflow from this check), not a naive
+    sum of every note's duration. This is deliberate and was audited after
+    the first version (a plain sum) was found to risk false-flagging
+    legitimate content it was never tested against:
+
+    - A chord's notes all share one offset — summing each note's full
+      duration separately would count a 3-note chord as 3x a single
+      note's duration, even though it occupies the SAME span of time. A
+      span measurement is unaffected by how many simultaneous notes share
+      an offset.
+    - Genuine multi-voice writing (two independent lines in one part,
+      e.g. music21 Voice sub-streams) similarly occupies overlapping,
+      not sequential, time — two full-measure voices together still span
+      exactly one measure, not two. A naive sum would double it and
+      false-flag an ordinary two-voice measure as a merge.
+    - A real merge (confirmed shape) is NOT simultaneous: it's the next
+      real measure's notes appended one after another, so their offsets
+      keep increasing past the declared meter — the span correctly
+      reflects the full merged duration either way.
+
+    Deliberately one-sided: a measure that falls SHORT of its time
+    signature (a pickup, or a piece's final incomplete measure) is never
+    flagged — those are legitimate and common. Tuplets never cause a
+    false positive either: music21's duration.quarterLength already
+    reflects a tuplet's actual performed duration (not its written note
+    value), so a correctly notated tuplet group spans exactly the
+    measure's normal capacity, same as any other measure. Returns False
+    (not flagged) when the measure carries no parseable time signature or
+    no notes — nothing to check against."""
     ts = measure.get("time_signature") or ""
     if "/" not in ts:
         return False
@@ -2148,8 +2187,13 @@ def _measure_overflows_time_signature(measure: dict) -> bool:
         return False
     if expected <= 0:
         return False
-    total = sum(float(n.get("duration_beats") or 0.0) for n in measure.get("notes", []))
-    return total > expected * _MEASURE_OVERFLOW_TOLERANCE
+    notes = measure.get("notes") or []
+    if not notes:
+        return False
+    starts = [float(n.get("offset") or 0.0) for n in notes]
+    ends = [float(n.get("offset") or 0.0) + float(n.get("duration_beats") or 0.0) for n in notes]
+    span = max(ends) - min(starts)
+    return span > expected * _MEASURE_OVERFLOW_TOLERANCE
 
 
 def score_pages_with_copista(pages: list[tuple[bytes, str]], start_measure: int, instrument: str = "") -> dict:

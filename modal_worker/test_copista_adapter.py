@@ -109,40 +109,79 @@ def _musicxml_bytes_multi_measure(measures_pitches, key_sharps=0, time_sigs=None
     return data
 
 
+def _seq_notes(durations):
+    """Sequential (non-overlapping) notes: each starts where the last one
+    ended — the real shape of ordinary melodic content AND of a genuine
+    barline-merge (the next real measure's notes appended after this one's,
+    not simultaneous with it)."""
+    notes = []
+    offset = 0.0
+    for d in durations:
+        notes.append({"offset": offset, "duration_beats": d})
+        offset += d
+    return notes
+
+
 def test_measure_overflows_time_signature_catches_real_confirmed_merges():
     print("\n[6] _measure_overflows_time_signature: unit tests against the ACTUAL "
           "confirmed merge shapes from the real cello and trumpet fixtures in "
           "\"MEDIANT -- Fix Copista's Measure-Boundary Errors\" (two real measures' "
           "worth of notes landing in one MusicXML <measure>), plus the cases it "
-          "must deliberately NOT flag.")
-    overflowing_4_4 = {"time_signature": "4/4",
-                        "notes": [{"duration_beats": 1.0} for _ in range(9)]}  # 9 beats in 4/4
-    check("9 beats in a 4/4 measure is flagged (real cello-shape merge)",
+          "must deliberately NOT flag — including the simultaneous-voices audit "
+          "from \"MEDIANT -- Improve Copista's Measure Recognition\".")
+    overflowing_4_4 = {"time_signature": "4/4", "notes": _seq_notes([1.0] * 9)}  # 9 sequential beats in 4/4
+    check("9 sequential beats in a 4/4 measure is flagged (real cello-shape merge)",
           w._measure_overflows_time_signature(overflowing_4_4) is True)
 
-    overflowing_3_4 = {"time_signature": "3/4",
-                        "notes": [{"duration_beats": 3.0}, {"duration_beats": 3.0}]}  # 6 beats in 3/4
-    check("6 beats in a 3/4 measure is flagged (real trumpet-shape merge)",
+    overflowing_3_4 = {"time_signature": "3/4", "notes": _seq_notes([3.0, 3.0])}  # 6 sequential beats in 3/4
+    check("6 sequential beats in a 3/4 measure is flagged (real trumpet-shape merge)",
           w._measure_overflows_time_signature(overflowing_3_4) is True)
 
-    normal_4_4 = {"time_signature": "4/4",
-                  "notes": [{"duration_beats": 1.0} for _ in range(4)]}
-    check("exactly 4 beats in a 4/4 measure is NOT flagged",
+    normal_4_4 = {"time_signature": "4/4", "notes": _seq_notes([1.0] * 4)}
+    check("exactly 4 sequential beats in a 4/4 measure is NOT flagged",
           w._measure_overflows_time_signature(normal_4_4) is False)
 
-    pickup = {"time_signature": "4/4", "notes": [{"duration_beats": 1.0}]}
+    pickup = {"time_signature": "4/4", "notes": _seq_notes([1.0])}
     check("a short pickup/anacrusis measure (1 beat in 4/4) is NOT flagged — "
           "the check is one-sided, short is never a defect",
           w._measure_overflows_time_signature(pickup) is False)
 
-    no_ts = {"time_signature": None, "notes": [{"duration_beats": 99.0}]}
+    no_ts = {"time_signature": None, "notes": _seq_notes([99.0])}
     check("a measure with no parseable time signature is NOT flagged — nothing to check against",
           w._measure_overflows_time_signature(no_ts) is False)
 
-    legit_6_8 = {"time_signature": "6/8",
-                 "notes": [{"duration_beats": 0.5} for _ in range(6)]}  # 3.0 beats = 6/8's real capacity
+    legit_6_8 = {"time_signature": "6/8", "notes": _seq_notes([0.5] * 6)}  # 3.0 beats = 6/8's real capacity
     check("a full, correctly-notated 6/8 measure is NOT flagged",
           w._measure_overflows_time_signature(legit_6_8) is False)
+
+    # Simultaneous-voices audit (requested in "MEDIANT -- Improve Copista's
+    # Measure Recognition"): a plain sum of durations would double- or
+    # triple-count simultaneous content and false-flag it as a merge. A
+    # span measurement (latest end minus earliest start) must not.
+    three_note_chord = {"time_signature": "4/4",
+                         "notes": [{"offset": 0.0, "duration_beats": 4.0},
+                                   {"offset": 0.0, "duration_beats": 4.0},
+                                   {"offset": 0.0, "duration_beats": 4.0}]}
+    check("a 3-note chord sustained the full measure is NOT flagged "
+          "(same offset, same span — not 3x the duration)",
+          w._measure_overflows_time_signature(three_note_chord) is False)
+
+    two_full_measure_voices = {
+        "time_signature": "4/4",
+        "notes": _seq_notes([1.0, 1.0, 1.0, 1.0]) + _seq_notes([2.0, 2.0])}
+    check("two independent voices each spanning one full 4/4 measure is NOT "
+          "flagged (overlapping time, not sequential — a naive sum would "
+          "see 8 beats and wrongly call it a merge)",
+          w._measure_overflows_time_signature(two_full_measure_voices) is False)
+
+    second_voice_runs_long = {
+        "time_signature": "4/4",
+        "notes": _seq_notes([1.0, 1.0, 1.0, 1.0]) +
+                 [{"offset": 0.0, "duration_beats": 9.0}]}
+    check("a voice that ITSELF spans 9 beats in a 4/4 measure is still "
+          "flagged even alongside a normal 4-beat voice — the span is the "
+          "longest-reaching content, not an average",
+          w._measure_overflows_time_signature(second_voice_runs_long) is True)
 
 
 def test_score_pages_with_copista_accepts_real_mid_piece_meter_change():

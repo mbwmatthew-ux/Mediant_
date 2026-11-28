@@ -58,24 +58,49 @@ Accuracy Validation" round):
   second, different cause: likely the tied half note's curve crossing the
   barline confusing copista's own barline/ink-continuity heuristic
   (src/copisteria/front.py's _ink_links and synthetic-barline-fill logic),
-  not a resolution problem. Because the fix only demonstrably works for
-  one of the two mechanisms, and was only validated on one clean synthetic
-  image (not on arbitrary skewed/real photos), per-system cropping was
-  NOT implemented as a preprocessing step — the full-page behavior is
-  preserved. What WAS implemented, since it addresses both mechanisms
-  without needing to know which one caused a given failure:
-  score_pages_with_copista now rejects (fails that page, same as any other
-  copista error) any measure whose notated duration exceeds its own time
-  signature's capacity by more than 1.5x (see
-  _measure_overflows_time_signature) — a merged measure can no longer
-  silently reach DTW grading as if it were ordinary content.
+  not a resolution problem.
+
+  Follow-up round ("MEDIANT -- Improve Copista's Measure Recognition")
+  tested whether per-system cropping generalizes to REAL photographed
+  scores (not just the clean synthetic cello page): cropped two systems
+  directly from the real Home Alone photo, and an even-tighter crop of
+  the trumpet's merged region. Result was genuinely mixed, not a clean
+  win: the tighter trumpet crop DID resolve its merge with accurate
+  content (independently re-confirmed against the photo: the tied-F5
+  figure is actually 4 real measures, not the 3 originally counted), but
+  cropping real systems out of the Home Alone photo helped nothing (that
+  page's actual bug, the leading-rest undercount, isn't a merge and
+  wasn't affected) AND introduced a new, consistent regression across
+  every real-photo crop tested (both Home Alone and trumpet): the key
+  signature was misread (C major instead of the real 1-flat) in every
+  cropped case, never in the full-page reading. Because the benefit is
+  inconsistent across real inputs and comes with a reproducible new
+  failure mode, per-system cropping was NOT implemented as a
+  preprocessing step — the full-page behavior is preserved, per this
+  round's own instruction to stop rather than extend into further
+  research once cropping failed to generalize.
+
+  What WAS implemented, since it addresses the merge regardless of which
+  mechanism caused it: score_pages_with_copista rejects (fails that page,
+  same as any other copista error) any measure whose notated content
+  SPANS more time than its own time signature's capacity by more than
+  1.5x (see _measure_overflows_time_signature) — a merged measure can no
+  longer silently reach DTW grading as if it were ordinary content. This
+  was itself audited and corrected once: the first version summed every
+  note's duration, which would have false-flagged a chord or genuine
+  multi-voice writing (simultaneous content, not sequential) as a merge.
+  It now measures the actual time SPAN (latest note-end minus earliest
+  note-start), which chords and overlapping voices don't inflate, while a
+  real merge (sequential, non-overlapping content) still triggers it.
 
 - The trumpet's "repeated F5" is NOT a pitch-recognition defect. Verified
   by pixel-level staff-position measurement against the real photo: the
-  three real measures before rehearsal 38 are a genuine tied/repeated F5
-  figure in the printed part. Copista's pitches there are correct; the
-  only defect is the measure-merge above (two of those real measures
-  landing in one output <measure>).
+  measures before rehearsal 38 are a genuine tied/repeated F5 figure in
+  the printed part (at least 4 real measures of it, not the 3 originally
+  counted — re-confirmed directly against the photo in the follow-up
+  round). Copista's pitches there are correct; the only defect is the
+  measure-merge above (two or more of those real measures landing in one
+  output <measure>).
 
 - Home Alone's "53 vs 58 measures" gap is a copista measure-undercount,
   not a parse_musicxml/music21 expansion bug. The raw MusicXML copista

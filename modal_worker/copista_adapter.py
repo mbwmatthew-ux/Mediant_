@@ -45,10 +45,30 @@ Accuracy Validation" round):
   material; the trumpet's "measure 1" is two real 3/4 measures of a tied
   F5 half note merged into one). On the cello page this also causes real
   content loss: the real printed page continues cleanly to at least
-  measure 19, but copista's output stops at measure 12. Not fixable on our
-  side — the raw MusicXML copista emits genuinely only contains one
-  <measure> element for the merged span; nothing downstream can recover
-  the missing boundary.
+  measure 19, but copista's output stops at measure 12.
+
+  A controlled experiment (see "MEDIANT -- Fix Copista's Measure-Boundary
+  Errors") found TWO DIFFERENT mechanisms behind this one symptom:
+  re-running the cello's affected systems as isolated, single-system crops
+  (clef+key preserved) fixed them completely — every crop came back as 2
+  clean 4.00-beat measures, no merge — pointing at low effective
+  resolution-per-system on a synthetic page that crams 7 systems into
+  1024x1024px. The SAME isolation does NOT fix the trumpet case (its
+  fixture was already a single-row crop and still merges), pointing at a
+  second, different cause: likely the tied half note's curve crossing the
+  barline confusing copista's own barline/ink-continuity heuristic
+  (src/copisteria/front.py's _ink_links and synthetic-barline-fill logic),
+  not a resolution problem. Because the fix only demonstrably works for
+  one of the two mechanisms, and was only validated on one clean synthetic
+  image (not on arbitrary skewed/real photos), per-system cropping was
+  NOT implemented as a preprocessing step — the full-page behavior is
+  preserved. What WAS implemented, since it addresses both mechanisms
+  without needing to know which one caused a given failure:
+  score_pages_with_copista now rejects (fails that page, same as any other
+  copista error) any measure whose notated duration exceeds its own time
+  signature's capacity by more than 1.5x (see
+  _measure_overflows_time_signature) — a merged measure can no longer
+  silently reach DTW grading as if it were ordinary content.
 
 - The trumpet's "repeated F5" is NOT a pitch-recognition defect. Verified
   by pixel-level staff-position measurement against the real photo: the

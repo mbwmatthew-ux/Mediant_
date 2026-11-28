@@ -78,6 +78,113 @@ def _musicxml_bytes(pitches, key_sharps=0, time_sig="4/4"):
     return data
 
 
+def _musicxml_bytes_multi_measure(measures_pitches, key_sharps=0, time_sigs=None):
+    """Like _musicxml_bytes but for several measures, each a list of pitches
+    (one quarter note per pitch). ``time_sigs``: optional {measure_index
+    (0-based): "N/D"} to insert a real mid-piece meter change — used to
+    prove the overflow check reads the signature IN EFFECT for each
+    measure, not just the piece's opening one."""
+    import music21 as m21
+    import tempfile
+
+    time_sigs = time_sigs or {0: "4/4"}
+    s = m21.stream.Score()
+    p = m21.stream.Part()
+    for i, pitches in enumerate(measures_pitches):
+        m = m21.stream.Measure(number=i + 1)
+        if i in time_sigs:
+            m.insert(0, m21.meter.TimeSignature(time_sigs[i]))
+        if i == 0:
+            m.insert(0, m21.key.KeySignature(key_sharps))
+        for pitch in pitches:
+            m.append(m21.note.Note(pitch, quarterLength=1.0))
+        p.append(m)
+    s.append(p)
+    with tempfile.NamedTemporaryFile(suffix=".musicxml", delete=False) as f:
+        path = f.name
+    s.write("musicxml", fp=path)
+    with open(path, "rb") as f:
+        data = f.read()
+    os.unlink(path)
+    return data
+
+
+def test_measure_overflows_time_signature_catches_real_confirmed_merges():
+    print("\n[6] _measure_overflows_time_signature: unit tests against the ACTUAL "
+          "confirmed merge shapes from the real cello and trumpet fixtures in "
+          "\"MEDIANT -- Fix Copista's Measure-Boundary Errors\" (two real measures' "
+          "worth of notes landing in one MusicXML <measure>), plus the cases it "
+          "must deliberately NOT flag.")
+    overflowing_4_4 = {"time_signature": "4/4",
+                        "notes": [{"duration_beats": 1.0} for _ in range(9)]}  # 9 beats in 4/4
+    check("9 beats in a 4/4 measure is flagged (real cello-shape merge)",
+          w._measure_overflows_time_signature(overflowing_4_4) is True)
+
+    overflowing_3_4 = {"time_signature": "3/4",
+                        "notes": [{"duration_beats": 3.0}, {"duration_beats": 3.0}]}  # 6 beats in 3/4
+    check("6 beats in a 3/4 measure is flagged (real trumpet-shape merge)",
+          w._measure_overflows_time_signature(overflowing_3_4) is True)
+
+    normal_4_4 = {"time_signature": "4/4",
+                  "notes": [{"duration_beats": 1.0} for _ in range(4)]}
+    check("exactly 4 beats in a 4/4 measure is NOT flagged",
+          w._measure_overflows_time_signature(normal_4_4) is False)
+
+    pickup = {"time_signature": "4/4", "notes": [{"duration_beats": 1.0}]}
+    check("a short pickup/anacrusis measure (1 beat in 4/4) is NOT flagged — "
+          "the check is one-sided, short is never a defect",
+          w._measure_overflows_time_signature(pickup) is False)
+
+    no_ts = {"time_signature": None, "notes": [{"duration_beats": 99.0}]}
+    check("a measure with no parseable time signature is NOT flagged — nothing to check against",
+          w._measure_overflows_time_signature(no_ts) is False)
+
+    legit_6_8 = {"time_signature": "6/8",
+                 "notes": [{"duration_beats": 0.5} for _ in range(6)]}  # 3.0 beats = 6/8's real capacity
+    check("a full, correctly-notated 6/8 measure is NOT flagged",
+          w._measure_overflows_time_signature(legit_6_8) is False)
+
+
+def test_score_pages_with_copista_accepts_real_mid_piece_meter_change():
+    print("\n[7] score_pages_with_copista: a page with a REAL mid-piece time "
+          "signature change (confirmed on the actual Home Alone fixture — see "
+          "copista_adapter.py's docstring) must be accepted, not flagged as a "
+          "merge, because the overflow check reads the signature in effect for "
+          "each measure rather than assuming the piece's opening one throughout.")
+    xml = _musicxml_bytes_multi_measure(
+        [["C4", "D4"], ["E4", "F4", "G4", "A4"]],
+        time_sigs={0: "2/4", 1: "4/4"})
+    ca.run_copista_page = lambda page_bytes, mime: (xml, None)
+
+    res = w.score_pages_with_copista([(b"page", "image/png")], start_measure=1)
+    check("no error — the real meter change is not mistaken for a merge",
+          not res.get("error"), res.get("error"))
+    check("both measures present", len(res.get("measures", [])) == 2, res.get("measures"))
+
+
+def test_score_pages_with_copista_rejects_a_merged_measure():
+    print("\n[8] score_pages_with_copista: a page whose MusicXML contains an "
+          "impossible measure (two real measures' worth of notes merged into "
+          "one <measure>, copista's confirmed barline-detection failure) must "
+          "be treated as a failed read — never silently passed through to "
+          "DTW grading as if it were ordinary content.")
+    # 8 quarter notes (exactly 2x capacity, matching the real confirmed
+    # trumpet merge's ratio) in a single declared-4/4 measure: two real
+    # measures' worth of material landing in one <measure>.
+    xml = _musicxml_bytes_multi_measure(
+        [["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"]],
+        time_sigs={0: "4/4"})
+    ca.run_copista_page = lambda page_bytes, mime: (xml, None)
+
+    res = w.score_pages_with_copista([(b"page", "image/png")], start_measure=1)
+    check("the page is treated as failed, not silently accepted",
+          res.get("measures") == [], res.get("measures"))
+    check("error names the real reason (exceeds time signature capacity)",
+          "exceed" in (res.get("error") or ""), res.get("error"))
+    check("source is NOT set — a rejected page is never attributed to copista",
+          "source" not in res)
+
+
 def test_run_copista_page_fails_closed_when_venv_missing():
     print("\n[1] run_copista_page: when the isolated copista venv doesn't exist "
           "(the normal case for any image NOT built with MEDIANT_BUILD_SCORE_ENGINE "
@@ -182,6 +289,9 @@ if __name__ == "__main__":
     test_score_pages_with_copista_multi_page_renumbers_sequentially()
     test_score_pages_with_copista_partial_failure()
     test_score_pages_with_copista_total_failure()
+    test_measure_overflows_time_signature_catches_real_confirmed_merges()
+    test_score_pages_with_copista_accepts_real_mid_piece_meter_change()
+    test_score_pages_with_copista_rejects_a_merged_measure()
 
     print("\n" + "=" * 70)
     passed = sum(1 for _, ok, _ in RESULTS if ok)

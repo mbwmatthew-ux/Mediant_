@@ -1959,10 +1959,20 @@ def parse_musicxml(score_bytes: bytes, start_measure: int, instrument: str = "")
         # A dynamic marking applies from where it appears until the next one, so
         # it has to persist across measures rather than being read per note.
         cur_dynamic = None
+        # Same idea for time signature: a piece can change meter partway
+        # through (confirmed on a real page — see
+        # score_pages_with_copista's measure-overflow check, which needs
+        # the signature IN EFFECT for each individual measure, not just the
+        # piece's opening one, to avoid flagging a genuine mid-piece meter
+        # change as a merged/garbled measure).
+        cur_time_sig = time_sig_str
 
         for i, m in enumerate(measure_elements):
             measure_num = m.number if m.number is not None else (start_measure + i)
             notes_out = []
+
+            for _ts in m.getElementsByClass(m21.meter.TimeSignature):
+                cur_time_sig = _ts.ratioString
 
             # Markings sit beside the notes in the measure stream, so collect
             # them in offset order and apply whichever is in force.
@@ -2038,6 +2048,12 @@ def parse_musicxml(score_bytes: bytes, start_measure: int, instrument: str = "")
             measures_out.append({
                 "number": measure_num,
                 "notes": notes_out,
+                # The signature in effect for THIS measure specifically —
+                # additive, existing consumers that only read "number"/
+                # "notes" are unaffected. Added for
+                # score_pages_with_copista's measure-overflow check; see
+                # cur_time_sig's comment above.
+                "time_signature": cur_time_sig,
             })
 
         print(f"[parse_musicxml] {len(measures_out)} measures, key={key_sig}, time={time_sig_str}")
@@ -2097,6 +2113,45 @@ def parse_score_document(score_bytes: bytes, start_measure: int, instrument: str
     return parse_musicxml(score_bytes, start_measure, instrument)
 
 
+# A real measure's notated content can never legitimately exceed its own
+# time signature's capacity — only fall short of it (a pickup/anacrusis
+# measure, or a piece's final incomplete measure). 1.5x is a deliberately
+# generous margin above 1.0x: confirmed real cases of copista's
+# barline-detection failure overflow by 2x or more (two whole measures'
+# worth of notes merged into one <measure> — see
+# score_pages_with_copista's docstring), so 1.5x already has headroom to
+# spare before it would ever risk flagging a legitimate measure.
+_MEASURE_OVERFLOW_TOLERANCE = 1.5
+
+
+def _measure_overflows_time_signature(measure: dict) -> bool:
+    """True when a measure's notes/rests sum to more than its own time
+    signature can hold — copista's confirmed barline-detection failure
+    (two or more real measures merged into one MusicXML <measure>, found
+    independently on the cello and trumpet fixtures in "MEDIANT -- Fix
+    Copista's Measure-Boundary Errors"). Deliberately one-sided: a measure
+    that falls SHORT of its time signature (a pickup, or a piece's final
+    incomplete measure) is never flagged — those are legitimate and common.
+    Tuplets never cause a false positive either: music21's
+    duration.quarterLength already reflects a tuplet's actual performed
+    duration (not its written note value), so a correctly notated tuplet
+    group sums to exactly the measure's normal capacity, same as any other
+    measure. Returns False (not flagged) when the measure carries no
+    parseable time signature — nothing to check against."""
+    ts = measure.get("time_signature") or ""
+    if "/" not in ts:
+        return False
+    try:
+        num_str, den_str = ts.split("/", 1)
+        expected = float(num_str) * 4.0 / float(den_str)
+    except (ValueError, ZeroDivisionError):
+        return False
+    if expected <= 0:
+        return False
+    total = sum(float(n.get("duration_beats") or 0.0) for n in measure.get("notes", []))
+    return total > expected * _MEASURE_OVERFLOW_TOLERANCE
+
+
 def score_pages_with_copista(pages: list[tuple[bytes, str]], start_measure: int, instrument: str = "") -> dict:
     """
     EXPERIMENTAL alternate score-reading engine (see copista_adapter.py's
@@ -2143,6 +2198,22 @@ def score_pages_with_copista(pages: list[tuple[bytes, str]], start_measure: int,
         if res.get("error") or not res.get("measures"):
             page_errors.append(f"page {page_idx}: unparseable copista output "
                                 f"({res.get('error') or 'zero measures'})")
+            failed_pages.append(page_idx)
+            continue
+
+        overflowing = [m.get("number") for m in res["measures"]
+                       if _measure_overflows_time_signature(m)]
+        if overflowing:
+            # A grossly invalid measure must never silently enter DTW
+            # grading as if it were ordinary content — the whole page is
+            # treated as a failed read, the same as any other page-level
+            # copista error, rather than passing merged/garbled measures
+            # downstream (see _measure_overflows_time_signature's
+            # docstring for what this catches and what it deliberately
+            # does not).
+            page_errors.append(
+                f"page {page_idx}: measure(s) {overflowing} exceed their "
+                f"time signature's capacity (likely a merged barline)")
             failed_pages.append(page_idx)
             continue
 

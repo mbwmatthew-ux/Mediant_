@@ -6187,6 +6187,64 @@ def test_align_audiveris_measures_declines_on_gapped_claude_numbers():
           aligned == {}, str(aligned))
 
 
+def test_detect_suspect_rest_gaps_catches_systematic_omission():
+    print("\n[162c] _detect_suspect_rest_gaps catches the real production failure "
+          "(Home Alone Pt. 2): all Claude reads agree to omit measures 9-14, which "
+          "actually have notes, extending a real 8-measure rest to 14 measures — "
+          "no Claude-vs-Claude disagreement exists to catch this, so only an "
+          "independent Audiveris read can")
+    # Claude's reconciled read for this row starts at measure 15 — it believes
+    # measures 1-14 are all rest (the real rest is only 1-8; 9-14 have notes).
+    claude_numbers_by_row = {(1, 1): [15, 16]}
+    audiveris_measures = (
+        [{"number": i, "notes": [{"pitch": None, "is_rest": True}]} for i in range(1, 9)]
+        + [{"number": i, "notes": [{"pitch": "D4", "is_rest": False}]} for i in range(9, 15)]
+    )
+    audiveris_by_row = {(1, 1): {"measures": audiveris_measures}}
+    suspect = w._detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure=1)
+    check("flags exactly the six real-note measures Claude silently omitted",
+          suspect == [9, 10, 11, 12, 13, 14], str(suspect))
+    check("does NOT flag the genuinely rest measures (1-8)",
+          not any(n in suspect for n in range(1, 9)), str(suspect))
+
+
+def test_detect_suspect_rest_gaps_no_false_positive_on_real_multirest():
+    print("\n[162d] _detect_suspect_rest_gaps raises nothing when the gap really is "
+          "all rest — Audiveris independently agreeing with Claude must not be "
+          "misread as a problem")
+    claude_numbers_by_row = {(1, 1): [9, 10]}
+    audiveris_measures = [{"number": i, "notes": [{"pitch": None, "is_rest": True}]} for i in range(1, 9)]
+    audiveris_by_row = {(1, 1): {"measures": audiveris_measures}}
+    suspect = w._detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure=1)
+    check("a genuine multirest that Audiveris confirms produces zero flags",
+          suspect == [], str(suspect))
+
+
+def test_detect_suspect_rest_gaps_checks_a_row_claude_said_nothing_about():
+    print("\n[162e] _detect_suspect_rest_gaps also checks a row Claude returned "
+          "ZERO measures for at all (an entire system swallowed), using "
+          "Audiveris's own count to keep the running measure number moving")
+    claude_numbers_by_row = {}  # Claude reported nothing anywhere
+    audiveris_measures = [
+        {"number": 1, "notes": [{"pitch": None, "is_rest": True}]},
+        {"number": 2, "notes": [{"pitch": "C4", "is_rest": False}]},
+    ]
+    audiveris_by_row = {(1, 1): {"measures": audiveris_measures}}
+    suspect = w._detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure=5)
+    check("flags the one real-note measure in the silently-omitted row",
+          suspect == [6], str(suspect))
+
+
+def test_detect_suspect_rest_gaps_ignores_audiveris_failure():
+    print("\n[162f] _detect_suspect_rest_gaps never guesses when Audiveris itself "
+          "failed or produced nothing for a row")
+    claude_numbers_by_row = {(1, 1): [9, 10]}
+    audiveris_by_row = {(1, 1): {"error": "Audiveris produced no export for this row"}}
+    suspect = w._detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure=1)
+    check("an Audiveris failure on the row produces zero flags, never a guess",
+          suspect == [], str(suspect))
+
+
 def test_read_score_notes_claude_dispatches_audiveris_per_row():
     print("\n[163] read_score_notes_claude dispatches one Audiveris call per raster "
           "row and collects results before the function returns, but never for a PDF page")
@@ -7574,6 +7632,10 @@ def main():
               test_group_measure_numbers_by_row_majority_vote,
               test_align_audiveris_measures_matches_only_on_equal_counts,
               test_align_audiveris_measures_declines_on_gapped_claude_numbers,
+              test_detect_suspect_rest_gaps_catches_systematic_omission,
+              test_detect_suspect_rest_gaps_no_false_positive_on_real_multirest,
+              test_detect_suspect_rest_gaps_checks_a_row_claude_said_nothing_about,
+              test_detect_suspect_rest_gaps_ignores_audiveris_failure,
               test_read_score_notes_claude_dispatches_audiveris_per_row,
               test_read_score_notes_claude_audiveris_breaks_a_genuine_tie,
               test_read_score_notes_claude_audiveris_tie_break_declines_when_no_match,

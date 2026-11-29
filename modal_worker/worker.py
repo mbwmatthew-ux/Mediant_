@@ -6464,6 +6464,96 @@ def _align_audiveris_measures(claude_numbers_by_row: dict[tuple[int, int], list[
     return aligned
 
 
+def _detect_suspect_rest_gaps(
+    claude_numbers_by_row: dict[tuple[int, int], list[int]],
+    audiveris_by_row: dict[tuple[int, int], dict],
+    start_measure: int,
+) -> list[int]:
+    """
+    Catches a failure mode the disagreement-based reconciliation above
+    structurally cannot see: Claude is prompted to OMIT any measure it
+    judges entirely rest, and a later measure's number is inferred purely
+    from the resulting gap (see read_score_notes_claude's prompt, rule 2:
+    "MULTIRESTS CONSUME MEASURE NUMBERS"). When all independent reads
+    agree to omit the same range — because they all misjudge how far a
+    real multirest actually extends, not from random noise — there is
+    nothing for the reads to disagree ON, so _measure_fingerprint-based
+    reconciliation finds no dispute and the gap is trusted as a real rest.
+
+    Root-caused 2026-11-29 on a real production take (Home Alone, Pt. 2):
+    the printed page has a genuine 8-measure rest (measures 1-8) followed
+    immediately by measures 9-14, which have real notes ("The House"
+    theme, mp). All independent Claude reads omitted measures 9-14 too,
+    extending the believed rest to 14 measures instead of 8 — six real
+    measures silently graded as if they were rests, with the DOWNSTREAM
+    audio-alignment step the only thing that ever caught it (six
+    consecutive "early entrance during the rest" flags), well after the
+    score had already been used for grading.
+    _align_audiveris_measures (above) explicitly declines to cross-check
+    a row with a gap in Claude's numbers ("a gapped row is treated
+    exactly like a count mismatch — skipped entirely") specifically
+    because a correct multirest ALSO produces a gap — so the one existing
+    cross-validation signal in this function is, by design, silent on
+    exactly the row shape this bug occurs in.
+
+    This function does not try to recover alignment or invent note
+    content — it only asks, independently of any count match: does
+    Audiveris's own row-local read (anchored at its row's first measure,
+    see run_audiveris_on_row) show real, non-rest content inside the
+    span Claude's numbering implies is rest? Audiveris and Claude are
+    independent algorithms reading the same ink, so this is a genuinely
+    different signal from "do N parallel Claude reads disagree with each
+    other" — it survives exactly the all-reads-agree-on-the-same-mistake
+    case the existing reconciliation cannot.
+
+    Scoped deliberately narrow:
+      - Detection only. Returns a list of suspect GLOBAL measure numbers;
+        never fabricates pitches, durations, or rest lengths for them.
+        The caller's job is to surface these for human review via the
+        existing mandatory score-review gate, not to grade against a guess.
+      - A row absent from claude_numbers_by_row (Claude returned NOTHING
+        for an entire system) is still checked against Audiveris when
+        Audiveris succeeded on it, using Audiveris's own count to keep
+        the running measure-number counter moving forward — there is
+        nothing else to anchor on for a row Claude said nothing about.
+      - Only measures Audiveris actually produced are checked (its crop
+        or recognition can itself fail/undercount — this never invents
+        positions beyond what Audiveris returned).
+    """
+    suspect: list[int] = []
+    all_row_keys = set(claude_numbers_by_row) | set(audiveris_by_row)
+    rows_in_order = sorted(all_row_keys, key=lambda k: (k[0], -1 if k[1] is None else k[1]))
+
+    expected_row_start = start_measure
+    for row_key in rows_in_order:
+        numbers = sorted(claude_numbers_by_row.get(row_key, []))
+        audiveris_result = audiveris_by_row.get(row_key)
+        audiveris_measures = (audiveris_result.get("measures") or []
+                              if audiveris_result and not audiveris_result.get("error") else [])
+
+        if numbers:
+            gap_len = numbers[0] - expected_row_start
+            if gap_len > 0 and audiveris_measures:
+                for pos in range(min(gap_len, len(audiveris_measures))):
+                    if any(not n.get("is_rest") for n in audiveris_measures[pos].get("notes", [])):
+                        suspect.append(expected_row_start + pos)
+            expected_row_start = numbers[-1] + 1
+        elif audiveris_measures:
+            # Claude reported nothing at all for this row — check every
+            # Audiveris measure it found, and advance the counter by
+            # Audiveris's own count (the only information available for
+            # a row Claude was silent on).
+            for pos, am in enumerate(audiveris_measures):
+                if any(not n.get("is_rest") for n in am.get("notes", [])):
+                    suspect.append(expected_row_start + pos)
+            expected_row_start += len(audiveris_measures)
+        # A row with no Claude numbers and no usable Audiveris result
+        # contributes nothing and cannot safely advance the counter —
+        # left as a known gap in this detector's coverage rather than
+        # guessed (same "don't guess" convention as the rest of this file).
+    return suspect
+
+
 # Page-omr/copista source values — the only value either adapter's success
 # path ever sets ("page_omr"/"copista"); a failed read never sets "source"
 # at all (see score_pages_with_page_omr's and score_pages_with_copista's
@@ -7113,6 +7203,18 @@ def read_score_notes_claude(
     if unresolved_count:
         print(f"[read_score_notes_claude] {unresolved_count} measure(s) could not be "
               f"resolved confidently out of {len(final_measures)}")
+
+    # See _detect_suspect_rest_gaps's docstring: catches every-read-agrees-
+    # on-the-same-mistake omissions the disagreement-based reconciliation
+    # above cannot see. Uses claude_numbers_by_row / audiveris_by_row,
+    # already computed earlier in this function for the tie-break and
+    # fusion steps — no new Claude or Audiveris calls.
+    suspected_omitted = _detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure)
+    if suspected_omitted:
+        print(f"[read_score_notes_claude] {len(suspected_omitted)} measure(s) look "
+              f"like they may have been silently omitted as rest, but Audiveris "
+              f"independently found real notes there: {suspected_omitted}")
+    base_result["suspected_omitted_measures"] = suspected_omitted
     return base_result
 
 

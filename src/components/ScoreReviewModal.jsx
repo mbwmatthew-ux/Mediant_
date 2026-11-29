@@ -23,6 +23,7 @@ export default function ScoreReviewModal({
   const [phase, setPhase] = useState('loading') // loading | ready | unrenderable | error
   const [musicxml, setMusicxml] = useState(null)
   const [bypassReason, setBypassReason] = useState(null)
+  const [suspectMeasures, setSuspectMeasures] = useState([])
   const [errorMsg, setErrorMsg] = useState('')
   const [deciding, setDeciding] = useState(false)
   const [fileURL, setFileURL] = useState(null)
@@ -74,6 +75,11 @@ export default function ScoreReviewModal({
           return
         }
         setMusicxml(result.musicxml)
+        setSuspectMeasures(
+          Array.isArray(result.parsedNotes?.suspected_omitted_measures)
+            ? result.parsedNotes.suspected_omitted_measures
+            : [],
+        )
         setPhase('ready')
       } catch (err) {
         if (!cancelled) {
@@ -176,6 +182,16 @@ export default function ScoreReviewModal({
               If the notes and measures don't match, pick "Doesn't match" and upload a clearer
               photo or a MusicXML/MXL file — we won't grade a take against a score you haven't confirmed.
             </p>
+            {suspectMeasures.length > 0 && (
+              <p className={styles.suspectWarning}>
+                Double-check measure{suspectMeasures.length > 1 ? 's' : ''}{' '}
+                {suspectMeasures.join(', ')} against your printed music — Mediant read{' '}
+                {suspectMeasures.length > 1 ? 'them' : 'it'} as rest{suspectMeasures.length > 1 ? 's' : ''},
+                but another independent check on the same image found signs of real notes there.
+                If your copy shows notes instead, pick "Doesn't match" and fix it with the
+                correction tool after this take is graded.
+              </p>
+            )}
             <div className={styles.compareGrid}>
               <div className={styles.pane}>
                 <p className={styles.paneLabel}>Your upload</p>

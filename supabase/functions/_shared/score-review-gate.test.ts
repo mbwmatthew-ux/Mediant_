@@ -4,8 +4,8 @@
 
 import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
-  computeTranscriptionFingerprint, currentReviewEngineVersion, isScoreApprovedForGrading,
-  ownsScorePath, scoreNeedsReview,
+  computeTranscriptionFingerprint, currentReviewEngineVersion, isMusicXmlReplacementPath,
+  isScoreApprovedForGrading, ownsScorePath, scoreNeedsReview,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -128,4 +128,21 @@ Deno.test('[Task2-3] a non-string path is never owned by anyone', () => {
   assertEquals(ownsScorePath('user-a', null), false)
   assertEquals(ownsScorePath('user-a', undefined), false)
   assertEquals(ownsScorePath('user-a', 123), false)
+})
+
+// "MEDIANT — Make Sheet-Music Corrections Possible": correct-score's
+// replace_file mode must refuse anything that isn't a real MusicXML/MXL
+// extension BEFORE it ever reaches the Modal preview call, so a renamed
+// image can never fall through to a real (paid) vision/OMR read.
+Deno.test('[Correction] accepts .musicxml, .xml, and .mxl, case-insensitively', () => {
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.musicxml'), true)
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.MXL'), true)
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.Xml'), true)
+})
+
+Deno.test('[Correction] refuses a non-MusicXML extension, including one disguised with a fake suffix', () => {
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.jpg'), false)
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.pdf'), false)
+  // the real extension is .jpg -- '.xml' only appears mid-filename
+  assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.xml.jpg'), false)
 })

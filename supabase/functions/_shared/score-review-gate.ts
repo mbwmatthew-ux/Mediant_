@@ -86,6 +86,16 @@ export function ownsScorePath(userId: string, path: unknown): boolean {
   return typeof path === 'string' && path.startsWith(`${userId}/`)
 }
 
+// Extracted for testability (see "MEDIANT — Make Sheet-Music Corrections
+// Possible"): correct-score's replace_file mode must never let a
+// mis-extensioned file (most concretely: an image renamed to end in
+// .xml) reach the real Modal preview call, since that call could fall
+// through to a real paid vision/OMR read instead of the free,
+// deterministic music21 parse this mode exists to guarantee.
+export function isMusicXmlReplacementPath(path: string): boolean {
+  return /\.(musicxml|xml|mxl)$/i.test(path)
+}
+
 // Mirrors analyze-performance's own score_cache-eligibility condition
 // exactly (scoreMimeType && /pdf|image/i.test(...)) — this gate must
 // apply to the SAME set of scores that path treats as image/PDF-sourced,

@@ -196,6 +196,12 @@ serve(async (req: Request) => {
       measureCount: result.measure_count ?? 0,
       error: result.error ?? null,
       scorePath: scoreCacheKey,
+      // The same structured score_cache.parsed_notes shape this endpoint
+      // already upserts above, surfaced to the caller for the first time —
+      // "MEDIANT — Make Sheet-Music Corrections Possible"'s direct-edit
+      // workflow needs the actual measures/notes to seed its editor, not
+      // just the rendered MusicXML text.
+      parsedNotes: (result.score && typeof result.score === 'object') ? result.score : null,
     }), { headers: jsonHeaders })
 
   } catch (err) {

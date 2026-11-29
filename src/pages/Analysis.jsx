@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext'
 import AnalysisOnboarding from '../components/AnalysisOnboarding'
 import { useReferenceAudio } from '../hooks/useReferenceAudio'
 import ReferenceAudioControls from '../components/ReferenceAudioControls'
+import ScoreCorrectionModal from '../components/ScoreCorrectionModal'
 import styles from './Page.module.css'
 import aStyles from './Analysis.module.css'
 import { playTick, playPop, playNav } from '../utils/sounds'
@@ -416,6 +417,14 @@ const videoRef    = useRef(null)
   const [showThreadMenu, setShowThreadMenu] = useState(null) // piece_title of thread with open menu
 
   const [showAnalysisIntro, setShowAnalysisIntro] = useState(false)
+
+  // "MEDIANT — Make Sheet-Music Corrections Possible": lets the student fix
+  // a wrong transcription for the take currently on screen. Closed by
+  // default; onCorrected just closes it and leaves the (now 'pending')
+  // score_cache row for the student to notice needs re-review on their
+  // next take submission — no take-level state to refresh here, since
+  // this take's own already-stored score/flags don't change retroactively.
+  const [showScoreCorrection, setShowScoreCorrection] = useState(false)
 
   // Overview / Session Summary tabs
   const [activeTab, setActiveTab] = useState('overview')
@@ -1978,6 +1987,12 @@ const videoRef    = useRef(null)
               {scorePageCount > 1 && (
                 <span className={aStyles.scorePagerLabel}>Page {currentScorePage + 1} of {scorePageCount}</span>
               )}
+              {isVisualScore && take?.score_path && (
+                <button type="button" className={aStyles.correctionBtn}
+                  onClick={() => { playTick(); setShowScoreCorrection(true) }}>
+                  Fix sheet music
+                </button>
+              )}
             </div>
             <ReferenceAudioControls
               isLoading={referenceAudio.isLoading}
@@ -2730,6 +2745,15 @@ const videoRef    = useRef(null)
 
       {showAnalysisIntro && (
         <AnalysisOnboarding onClose={() => setShowAnalysisIntro(false)} />
+      )}
+
+      {showScoreCorrection && (
+        <ScoreCorrectionModal
+          scorePath={take?.score_path || null}
+          scorePaths={take?.score_paths?.length ? take.score_paths : null}
+          onCorrected={() => setShowScoreCorrection(false)}
+          onClose={() => setShowScoreCorrection(false)}
+        />
       )}
     </div>
   )

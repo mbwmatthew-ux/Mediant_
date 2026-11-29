@@ -12532,6 +12532,83 @@ def preview_score(body: dict) -> dict:
     return _preview_score(body)
 
 
+_MAX_CORRECTION_MEASURES = 400
+_MAX_NOTES_PER_MEASURE = 64
+_MAX_NOTE_DURATION_BEATS = 64.0
+
+
+def _validate_correction_measures(measures: object) -> str | None:
+    """Structural-only validation for a user-submitted correction (see
+    "MEDIANT — Make Sheet-Music Corrections Possible"). Checks shape and
+    sane bounds, nothing musical — never rewrites, fills in, or guesses a
+    value; a measure/note the user left wrong or incomplete is rejected
+    back to them, not corrected on their behalf. Pitch spelling itself is
+    validated by music21 inside score_dict_to_musicxml (which already
+    fails safe to None on bad input) rather than duplicated here, so a
+    pitch this function accepts can still be refused at render time.
+    Returns an error string, or None when the shape is acceptable."""
+    if not isinstance(measures, list) or not measures:
+        return "measures must be a non-empty list"
+    if len(measures) > _MAX_CORRECTION_MEASURES:
+        return f"too many measures (max {_MAX_CORRECTION_MEASURES})"
+    for m in measures:
+        if not isinstance(m, dict):
+            return "each measure must be an object"
+        if not isinstance(m.get("number"), int) or m["number"] < 1:
+            return "each measure needs a positive integer 'number'"
+        notes = m.get("notes")
+        if not isinstance(notes, list):
+            return f"measure {m.get('number')}: 'notes' must be a list"
+        if len(notes) > _MAX_NOTES_PER_MEASURE:
+            return f"measure {m.get('number')}: too many notes (max {_MAX_NOTES_PER_MEASURE})"
+        for n in notes:
+            if not isinstance(n, dict):
+                return f"measure {m.get('number')}: each note must be an object"
+            dur = n.get("duration_beats")
+            if not isinstance(dur, (int, float)) or not (0 < dur <= _MAX_NOTE_DURATION_BEATS):
+                return (f"measure {m.get('number')}: duration_beats must be a number "
+                        f"between 0 and {_MAX_NOTE_DURATION_BEATS}")
+            if not n.get("is_rest") and not n.get("pitch"):
+                return (f"measure {m.get('number')}: a note needs either a pitch or "
+                        f"is_rest: true")
+    return None
+
+
+def _render_score_correction(body: dict) -> dict:
+    """Re-renders a user-submitted correction (either a direct measure
+    edit, or the re-parse of a replacement MusicXML/MXL file) back out as
+    MusicXML for re-preview, reusing score_dict_to_musicxml verbatim — no
+    new rendering logic, same faithful-rendering/fail-safe contract that
+    function already documents. Pure, offline, no network or paid
+    inference: structural validation + a music21 Stream build only.
+
+    Accepts: {"measures": [...]} in the same shape parse_musicxml/
+    page_omr_adapter/read_score_notes_claude all already produce.
+    Returns: {"musicxml": str, "measure_count": int} on success, or
+    {"error": str} — never raises.
+    """
+    measures = body.get("measures")
+    err = _validate_correction_measures(measures)
+    if err:
+        return {"error": err}
+
+    musicxml = score_dict_to_musicxml({"measures": measures})
+    if musicxml is None:
+        return {"error": "Could not render this correction — check the note values "
+                          "(pitch names like C4, F#5, or Bb3; durations in beats)."}
+    return {"musicxml": musicxml, "measure_count": len(measures)}
+
+
+@app.function(image=image, timeout=30)
+@modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
+def render_score_correction(body: dict) -> dict:
+    """Deployable wrapper. See _render_score_correction. requires_proxy_auth=True:
+    not public — called only by supabase/functions/correct-score, same
+    posture as preview_score, though this endpoint itself never spends
+    anything (no paid inference, no network fetch)."""
+    return _render_score_correction(body)
+
+
 def _detect_screenshot(image_bytes: bytes) -> bool:
     """
     Heuristic screenshot detector, run against an uploaded score image

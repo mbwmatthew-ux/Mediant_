@@ -298,6 +298,20 @@
 .scoreSideArrow:hover:not(:disabled) { background: var(--surface-hover, var(--panel-tint)); color: var(--text); }
 .scoreSideArrow:disabled { opacity: 0.35; cursor: default; }
 .scorePagerLabel { color: var(--text-muted); font-size: 0.76rem; font-weight: 500; margin-left: auto; }
+
+/* ── Score correction entry point ───────────────────────────────────────── */
+/* Reuses .explainBtn's pill styling — small, accent-bordered, cut-corner,
+   never competing with the primary score display. margin-left: auto only
+   when there's no page pager to push against (that one already claims
+   margin-left: auto in .scorePagerLabel above). */
+.correctionBtn {
+  align-items: center; background: var(--accent-bg, rgba(192,144,64,0.10));
+  border: 1px solid var(--accent-border, rgba(192,144,64,0.32)); border-radius: 2px 10px 2px 10px;
+  color: var(--accent); cursor: pointer; display: inline-flex; font: inherit;
+  font-size: 0.74rem; font-weight: 600; gap: 5px; margin-left: 10px; padding: 5px 12px;
+  transition: background 130ms ease, border-color 130ms ease; white-space: nowrap;
+}
+.correctionBtn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 /* display:flex on the container + margin:auto on the (single) child is the
    correct way to center something that might overflow and need to scroll.
    align-items/justify-content:center on the CONTAINER do NOT work here — that's

@@ -1,5 +1,40 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-28 — Score-correction workflow: fix a wrong transcription after the fact
+
+- New entry point on an existing take's Analysis view ("Fix sheet music", next to the score panel, shown whenever the take has an image/PDF score): opens `ScoreCorrectionModal`, offering two repair paths for a wrong recognized transcription.
+- **Replace with a verified file**: upload a MusicXML/MXL file; reuses the existing `preview_score` Modal endpoint's deterministic `music21` parse unchanged (refused before any Modal call if the extension isn't `.musicxml`/`.xml`/`.mxl`, and refused again after parsing if it didn't come back through the deterministic engine — never falls through to a paid vision/OMR read).
+- **Edit measures directly**: a plain per-note editable list (pitch, duration, rest, articulation, dynamic) per measure, with insert/remove measure and insert/remove note — no notation editor. New Modal endpoint `render_score_correction` (`modal_worker/worker.py`) re-renders the edit as MusicXML for preview, reusing the existing `score_dict_to_musicxml` verbatim; `_validate_correction_measures` rejects malformed/out-of-range input rather than ever filling in or guessing a value.
+- New edge function `supabase/functions/correct-score/index.ts` (modes `fetch_current` / `replace_file` / `manual_edit`) overwrites the SAME `score_cache` row the take's `scorePath` already resolves to, forcing `review_status` back to `'pending'` — `analyze-performance`'s existing gate already refuses to grade a `'pending'` score, so "require fresh approval" falls out of the existing gate with zero changes to it. The student re-confirms through the existing `review-score` endpoint, unchanged.
+- New `score_cache.correction_source` column (migration `20261128000000`) — provenance only, no gating change.
+- Tested against this session's own three documented recognition failures as explicit corrections (not inferred): Home Alone's undercounted 8-measure rest, the cello's merged measure, the trumpet's merged tied-F5 region — all three render correctly when the real values are submitted directly (`modal_worker/test_score_correction.py`, 16/16). Full regression: `test_analysis.py` 734/734, `test_page_omr_adapter.py` 51/51, `test_copista_adapter.py` 36/36, 837/837 total. Frontend `npm run build` and `eslint` on new/changed files clean.
+- Owner setup needed before use: `MODAL_SCORE_CORRECTION_URL` Supabase secret, pointing at the new `render_score_correction` Modal endpoint (same pattern as the existing `MODAL_SCORE_PREVIEW_URL`). No `modal deploy` run this round.
+- Deno tests added (`score-review-gate.test.ts`) for the new `isMusicXmlReplacementPath` helper — not executed in this environment (no local `deno`), same as the file's existing tests.
+
+## 2026-11-22 (2) — Owner-only canary routing for the hybrid Modal worker (local prep, not deployed)
+
+- `supabase/functions/analyze-performance/worker-routing.ts`: `resolveWorkerUrl(userId, env)` routes to a canary Modal URL only when both `MEDIANT_CANARY_OWNER_USER_ID` and `MEDIANT_CANARY_MODAL_WORKER_URL` are set server-side AND `userId` (the already-JWT-verified `user.id`, never a client-supplied value) matches the owner id. Any missing/partial config falls through to the existing `MODAL_WORKER_URL` for everyone, unchanged.
+- `index.ts`'s Modal dispatch now calls `resolveWorkerUrl` instead of reading `MODAL_WORKER_URL` directly, and stamps the existing `pipeline_debug` JSONB column (`takes`, added `20260630000005`) with `routed_to: "canary"` when it fires — no new migration.
+- 6 new Deno unit tests (`worker-routing.test.ts`), zero network, all green. Re-verified `test_analysis.py` (728/728), `test_v1_hybrid_integration.py` (2/2), `test_benchmark_full_pipeline.py` (1/1) at HEAD to confirm the P0 alignment fix and the V1/V2 hybrid both remain intact on the worker.py the canary would deploy.
+- Commit `12b87a5`. No Modal/Supabase/frontend deployment executed — stopped per the directive's explicit instruction, pending owner approval. See `agent_workspace/AGENT_TASKS.md` → Needs Review for the exact deployment sequence and rollback.
+
+## 2026-11-22 — Fix: DTW alignment measure-1 time collapse (P0 Alignment Correction)
+
+- Root cause: `_dtw_path`'s Sakoe-Chiba band (`max(4, int(max(n, m_len) * 0.25))`) didn't guarantee covering `abs(n - m_len)`. On real MusicNet 2288 (n=1104 audio clusters vs m_len=761 score notes, gap 343 > band 276), the DTW corridor emptied near the matrix's bottom-right corner, the last row went entirely `np.inf`, and the traceback's inf-tied comparisons free-fell back to score index 0 — 342 of 1104 real audio clusters (0.79-56.24s) landed on measure 1.
+- This fed `audioAlignment` in the webhook, which `supabase/functions/ask-coach/index.ts` injects verbatim into the coaching chat's prompt — a real student-facing defect, not just an internal metric.
+- Fix: `band = max(4, int(max(n, m_len) * 0.25), abs(n - m_len))` — the standard Sakoe-Chiba connectivity condition. One line, `modal_worker/worker.py`.
+- Added an independent safeguard in `assess_quality`: detects any measure whose aligned span is a robust outlier against the piece's own tempo + median neighboring-measure span, downgrades trust, and names the measure in a caveat — without touching `audioAlignment`'s actual contents or `scorePracticeInsights`.
+- Verified against the real injected-error and control MusicNet 2288 recordings (CREPE/DTW only, zero paid calls): measure 1 now spans 0.25s; the real known A4→F4 injection at ~10.3s now falls exactly inside the corrected measure-4 window; error and control runs agree byte-for-byte on every measure except the one substituted note.
+- 4 new regression tests, `test_analysis.py` 727→736, red-green verified. Full suite + `test_benchmark_full_pipeline.py` + `test_v1_hybrid_integration.py` green. Commit `7b369e3`.
+
+## 2026-11-14 — Directive D: local E2E test of V2 persistence/display — GO, two real defects found and fixed
+
+- Installed Docker Desktop (explicitly authorized) to get a disposable local Supabase stack running; `supabase init` + `supabase start`, localhost-only, nothing linked to the hosted project.
+- Found and fixed a migration-ordering defect: `20260630000001_create_profiles.sql` referenced `public.teacher_students` (created one migration later) in two RLS policies, breaking any from-scratch migration replay. Moved those two policies into `20260630000002_create_teacher_students.sql`, after the table exists.
+- Found and fixed a UI defect: the only control that reveals the "summary" view (where V2's sheet-music practice suggestions render) was gated on `take.flags.length > 0` — always false for V2 takes, so the practice-suggestions feature shipped 2026-11-10 was persisted and returned correctly but unreachable in the UI for every V2 take. Fixed in `src/pages/Analysis.jsx` by also allowing the toggle when there are practice targets to show.
+- Verified live, in a real headless-Chromium browser (Playwright, already a repo dependency) against the real app and real edge functions: synthetic V2 result through `analysis-webhook` → persists in `takes` → returns via `job-status` → renders measure, suggestion, and "Based on your sheet music" label, no false "clean performance" claim. V1 control (real flag) still renders correctly, confirming no regression.
+- No real recordings, no paid Claude calls, no deployment. Disposable stack and dev server stopped afterward; local-only test secrets deleted. Fixes left uncommitted pending review.
+
 ## 2026-11-13 (3) — blind-review protocol frozen in AGENT_TASKS.md, still deferred, no packet assembled
 
 - Owner specified the exact blind-listening-review protocol (≤16 excerpts, half from saved D flags / half independent, HARPSET excerpts show only the original score, randomized hidden-label clip IDs, confirmed/false/ambiguous reported per group and never pooled, recall left unmeasured if too few independent mistakes surface). Recorded verbatim in `AGENT_TASKS.md` (Needs Review) so it can execute exactly once a qualified listener is confirmed.

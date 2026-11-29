@@ -12,6 +12,23 @@ import { playTick, playPop, playNav } from '../utils/sounds'
 
 function capitalize(s) { return s ? s[0].toUpperCase() + s.slice(1) : s }
 
+// "MEDIANT -- Finalize Sheet-Music Correction": a REAL, confirmed gap found
+// while verifying this feature end-to-end. analyze-performance's score-
+// review gate (scoreNeedsReview) only applies when the request's own
+// scoreMimeType matches /pdf|image/i -- but the existing follow-up-take
+// upload flow (handleFileUpload, below) never sent scoreMimeType at all,
+// so the gate silently never ran for ANY follow-up take, correction or
+// not. This infers it from the score's own file extension (the same
+// signal isVisualScore/isPdfScore already use elsewhere in this file),
+// so a corrected-but-not-yet-re-approved score is actually blocked, not
+// just blocked when a client happens to remember to pass the mime type.
+function inferScoreMimeType(scorePath) {
+  const p = (scorePath || '').toLowerCase()
+  if (p.endsWith('.pdf')) return 'application/pdf'
+  const m = p.match(/\.(jpe?g|png|webp|heic)$/)
+  return m ? `image/${m[1] === 'jpg' ? 'jpeg' : m[1]}` : undefined
+}
+
 /**
  * Render the coach's explanation text: paragraphs on blank lines, **bold** for
  * the section labels the Explain prompt asks for. Deliberately tiny — this is
@@ -425,6 +442,7 @@ const videoRef    = useRef(null)
   // next take submission — no take-level state to refresh here, since
   // this take's own already-stored score/flags don't change retroactively.
   const [showScoreCorrection, setShowScoreCorrection] = useState(false)
+  const [isReanalyzing, setIsReanalyzing] = useState(false)
 
   // Overview / Session Summary tabs
   const [activeTab, setActiveTab] = useState('overview')
@@ -1454,6 +1472,7 @@ const videoRef    = useRef(null)
               videoPath:      filePath,
               videoMimeType:  file.type || 'video/mp4',
               scorePath:      take?.score_path || null,
+              scoreMimeType:  inferScoreMimeType(take?.score_path),
               pieceTitle:     activeThreadTitle,
               composer:       activeThread?.piece_composer,
               instrument:     activeThread?.instrument,
@@ -1564,6 +1583,98 @@ const videoRef    = useRef(null)
         })
         setChatLoading(false)
       }, 4000)
+    }
+  }
+
+  // "MEDIANT -- Finalize Sheet-Music Correction": a correction never
+  // updates an already-completed take's own stored score/flags in
+  // place (that take was graded in the past, against whatever was
+  // approved at the time) -- it only changes what grading will use for
+  // the NEXT submission against this scorePath. This re-runs a real
+  // analysis against the SAME recording already on this take (no new
+  // upload, same mechanism handleFileUpload already uses for a
+  // follow-up take, just skipping the upload step), so the student can
+  // see a report that reflects the fix without re-recording. Produces a
+  // NEW take in the thread, same as any other submission -- it does not
+  // overwrite the current one, since that already-graded result is a
+  // real historical record (same posture as every other take here).
+  async function handleReanalyzeExistingRecording() {
+    if (!take?.video_path) return
+    if (isDemoTake || !user?.id) {
+      setChatMessages(prev => [...prev, {
+        role: 'assistant',
+        content: "Re-analysis isn't available in the demo sandbox.",
+      }])
+      return
+    }
+    playTick()
+    setIsReanalyzing(true)
+    const nextTakeNum = takesForActiveThread.length + 1
+    setChatMessages(prev => [...prev, {
+      role: 'user', content: 'Re-analyze this performance with the corrected sheet music',
+    }, {
+      role: 'assistant',
+      content: `[Mediant is re-analyzing your recording against the corrected sheet music (Take ${nextTakeNum})... This will take a moment.]`,
+    }])
+
+    try {
+      const resp = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/analyze-performance`,
+        {
+          method:  'POST',
+          headers: {
+            'Content-Type':  'application/json',
+            'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token}`,
+            'apikey':        import.meta.env.VITE_SUPABASE_ANON_KEY,
+          },
+          body: JSON.stringify({
+            videoPath:      take.video_path,
+            videoMimeType:  take.video_mime_type || 'video/mp4',
+            scorePath:      take?.score_path || null,
+            scoreMimeType:  inferScoreMimeType(take?.score_path),
+            pieceTitle:     activeThreadTitle,
+            composer:       activeThread?.piece_composer,
+            instrument:     activeThread?.instrument,
+            songId:         activeSongId ?? null,
+            notes:          'Re-analysis after a sheet-music correction',
+            declaredBpm:    take?.declared_bpm ?? undefined,
+          }),
+        },
+      )
+      if (!resp.ok) {
+        let msg = 'Failed to start re-analysis'
+        try { const b = await resp.json(); if (b?.error) msg = b.error } catch { /* keep */ }
+        throw new Error(msg)
+      }
+      const jobResult = await resp.json()
+      if (jobResult?.error) throw new Error(jobResult.error)
+
+      const jobId = jobResult?.jobId
+      let completedTake = null
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 4000))
+        const { data, error } = await supabase.from('takes').select('*').eq('id', jobId).single()
+        if (!error && data && data.job_status === 'done') { completedTake = data; break }
+      }
+
+      if (completedTake) {
+        setAllTakes(prev => [completedTake, ...prev])
+        setSelectedTakeId(completedTake.id)
+        const reply = `Re-analysis complete for Take ${nextTakeNum}! \n\n**New Score: ${completedTake.score}/100**.\n\nThis reflects the corrected sheet music. Here's what Mediant found:\n${completedTake.flags?.map(f => `- **m.${f.measure}${f.measure_end ? `–${f.measure_end}` : ''}**: ${f.title}`).join('\n') || '- No critical issues flagged!'}`
+        setChatMessages(prev => {
+          const clean = prev.slice(0, prev.length - 1)
+          return [...clean, { role: 'assistant', content: reply }]
+        })
+      } else {
+        throw new Error('Re-analysis polling timed out')
+      }
+    } catch (err) {
+      setChatMessages(prev => {
+        const clean = prev.slice(0, prev.length - 1)
+        return [...clean, { role: 'assistant', content: `Sorry, re-analysis didn't complete: ${err.message}. Please try again.` }]
+      })
+    } finally {
+      setIsReanalyzing(false)
     }
   }
 
@@ -1988,9 +2099,9 @@ const videoRef    = useRef(null)
                 <span className={aStyles.scorePagerLabel}>Page {currentScorePage + 1} of {scorePageCount}</span>
               )}
               {isVisualScore && take?.score_path && (
-                <button type="button" className={aStyles.correctionBtn}
+                <button type="button" className={aStyles.correctionBtn} disabled={isReanalyzing}
                   onClick={() => { playTick(); setShowScoreCorrection(true) }}>
-                  Fix sheet music
+                  {isReanalyzing ? 'Re-analyzing…' : 'Fix sheet music'}
                 </button>
               )}
             </div>
@@ -2751,6 +2862,8 @@ const videoRef    = useRef(null)
         <ScoreCorrectionModal
           scorePath={take?.score_path || null}
           scorePaths={take?.score_paths?.length ? take.score_paths : null}
+          canReanalyze={Boolean(take?.video_path) && !isDemoTake}
+          onReanalyze={handleReanalyzeExistingRecording}
           onCorrected={() => setShowScoreCorrection(false)}
           onClose={() => setShowScoreCorrection(false)}
         />

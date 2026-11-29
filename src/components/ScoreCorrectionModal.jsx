@@ -42,7 +42,7 @@ async function callCorrectScore(body) {
 }
 
 export default function ScoreCorrectionModal({
-  scorePath, scorePaths, onCorrected, onClose,
+  scorePath, scorePaths, canReanalyze, onCorrected, onReanalyze, onClose,
 }) {
   // choose -> upload | edit -> preview ; any screen can fall back to error
   const [screen, setScreen] = useState('choose')
@@ -193,9 +193,10 @@ export default function ScoreCorrectionModal({
       )
       const result = await resp.json()
       if (!resp.ok || result.error) throw new Error(result.error || 'Could not confirm your correction.')
-      onCorrected?.()
+      setScreen('done')
     } catch (err) {
       setErrorMsg(err.message)
+    } finally {
       setBusy(false)
     }
   }
@@ -314,6 +315,28 @@ export default function ScoreCorrectionModal({
                 {busy ? 'Saving…' : 'Looks right — use for grading'}
               </button>
             </div>
+          </div>
+        )}
+
+        {screen === 'done' && (
+          <div className={styles.message}>
+            <p className={styles.doneTitle}>Correction saved and approved.</p>
+            <p>
+              Mediant will use this corrected transcription starting with your next
+              analysis of this piece. <strong>This doesn't change the report you're
+              already looking at</strong> — it was graded against the score as it
+              stood at the time.
+            </p>
+            {canReanalyze ? (
+              <div className={styles.actions}>
+                <button className={styles.secondaryBtn} onClick={onCorrected}>Done for now</button>
+                <button className={styles.primaryBtn} onClick={() => { onReanalyze?.(); onCorrected?.() }}>
+                  Re-analyze this performance now
+                </button>
+              </div>
+            ) : (
+              <button className={styles.primaryBtn} onClick={onCorrected}>Done</button>
+            )}
           </div>
         )}
 

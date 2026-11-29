@@ -311,7 +311,8 @@
   font-size: 0.74rem; font-weight: 600; gap: 5px; margin-left: 10px; padding: 5px 12px;
   transition: background 130ms ease, border-color 130ms ease; white-space: nowrap;
 }
-.correctionBtn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+.correctionBtn:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: #fff; }
+.correctionBtn:disabled { opacity: 0.6; cursor: default; }
 /* display:flex on the container + margin:auto on the (single) child is the
    correct way to center something that might overflow and need to scroll.
    align-items/justify-content:center on the CONTAINER do NOT work here — that's

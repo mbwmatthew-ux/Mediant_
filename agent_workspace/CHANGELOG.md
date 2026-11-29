@@ -1,5 +1,11 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-29 (2) — Rest-gap detection upgraded to actual recovery
+
+- Owner's follow-up ask after the detection fix below: "fix Claude vision so that part is actually read," not just flagged. Added `resolve_suspected_rest_gap` + `_recover_suspected_rest_gaps` (`modal_worker/worker.py`): one bounded (max 3/analysis), targeted re-verification call per affected row, asking for an explicit answer per enumerated measure number instead of inferring rest-by-omission — the exact mechanism that let the original bug slip past 3 independent reads. Uses the whole row crop rather than a tight per-measure crop (`align_claude_to_measure_crops`'s own docstring already explains why per-measure crop indexing is untrustworthy inside a misjudged multirest region).
+- A confirmed recovery (passes revalidation) is spliced into the graded score with its real notes; an unconfirmed one stays out of the score and keeps the existing human-review warning — never fabricated either way.
+- 2 new end-to-end tests (`read_score_notes_claude` through the full mocked pipeline) prove both outcomes directly. 909/909 total. Deployed via `modal deploy`.
+
 ## 2026-11-29 — Two real bugs from first live use, both fixed and deployed
 
 - **"Re-analyze this performance now" did nothing visible.** It fired a fire-and-forget call and closed the modal in the same tick; the only feedback (loading/success/error) went to the coach chat, invisible right after a modal closes. Split into a fast, awaited kickoff (errors now show inline in the modal, matching every other action there) and the existing slow background poll-to-completion (still chat-reported — it can take minutes). `src/pages/Analysis.jsx`, `src/components/ScoreCorrectionModal.jsx`. Commit `64af899`.

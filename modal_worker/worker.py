@@ -5905,8 +5905,25 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
         return {"key_signature": None, "time_signature": None, "tempo_marking": None,
                 "measures": [], "error": f"{type(e).__name__}: {e}"}
     _messages = [{"role": "user", "content": [*vision_parts, {"type": "text", "text": prompt}]}]
+    # Right-size the output reservation to this batch's actual content
+    # instead of a flat 64000 ceiling every time, regardless of whether
+    # the batch is a single row or a full 19-image page. A flat worst-case
+    # ceiling means even a short, simple piece reserves (and gets refused
+    # for) the same $0.996 as a dense 19-image batch. 4000 tokens/unit is
+    # a deliberately generous per-row/per-pdf-page allowance: the old
+    # max_tokens=8192 is independently known to have been too LOW for "a
+    # couple of pages" (see the streaming comment below) -- i.e. under
+    # roughly 4096/page for that real failure -- so this stays comfortably
+    # above that known-insufficient point while still shrinking well below
+    # 64000 for the common case of a short piece. 2000 is the same floor
+    # resolution calls already use successfully for one measure; 64000 is
+    # the existing, already-proven-safe ceiling for a genuinely large
+    # batch -- this only ever asks for LESS than before, never more, so it
+    # cannot introduce new truncation risk.
+    _num_units = sum(1 for p in vision_parts if p.get("type") in ("image", "document"))
+    _max_output_tokens = min(64000, max(2000, 4000 * max(1, _num_units)))
     _reserved_usd, _budget_ok = reserve_claude_call_budget(
-        client, "claude-sonnet-5", _messages, max_output_tokens=64000, budget=budget)
+        client, "claude-sonnet-5", _messages, max_output_tokens=_max_output_tokens, budget=budget)
     if not _budget_ok:
         return {"key_signature": None, "time_signature": None, "tempo_marking": None,
                 "measures": [], "error": "paid-call budget exhausted or uncountable before this score read"}
@@ -5922,7 +5939,7 @@ def _call_claude_score_batch(vision_parts: list, prompt: str, anthropic_api_key:
         # the supported way to ask for a long generation.
         with client.messages.stream(
             model="claude-sonnet-5",
-            max_tokens=64000,
+            max_tokens=_max_output_tokens,
             # Reading a score is a deterministic extraction task, not a creative
             # one. At the API default (1.0) on the legacy model, the SAME photo
             # produced materially different parses run to run — 54 vs 64 vs 68
@@ -6732,18 +6749,18 @@ def read_score_notes_claude(
     would silently throw away exactly the cases this function exists to
     catch.
 
-    As of 2026-10-09, all three reads are dispatched in PARALLEL from the
-    very start of this function, not two sequentially with a third only
-    conditionally dispatched after confirming A and B disagree. This always
-    costs 3 Claude vision calls (the third is simply discarded, unused, when
-    A and B agree) — trading that against latency: a real production take
-    disagreed on every measure between every pair of reads, so the old
-    "common case costs 2x, not 3x" framing did not hold for it, and the old
-    sequential-then-conditional shape cost A+B+C summed in wall time
-    (confirmed: ~10m37s) wherever a third read was genuinely needed, instead
-    of max(A,B,C) (~4m47s on that same take). See the dispatch site's own
-    comment for the full reasoning and the explicit decision to accept the
-    added per-run cost.
+    Between 2026-10-09 and 2026-11-29, all three reads were dispatched in
+    PARALLEL from the very start of this function (not two first with a
+    third only conditionally dispatched after confirming A and B disagree)
+    to trade money for latency: max(A,B,C) wall time instead of A+B+C, at
+    the cost of always paying for a third Claude vision call even when A
+    and B agree and it's discarded unused. Reverted 2026-11-29 (P0 cost
+    directive) now that dollar cost, not wall time, is the binding
+    constraint — a real production probe of this exact function
+    (modal_worker/probe_result_2243.json) measured $0.98-$1.11 for ONE
+    piece, and Gemini+coaching alone already spend ~92% of the $0.25 hard
+    per-take ceiling. C is dispatched only once A and B are confirmed to
+    disagree — see the dispatch site's own comment for the full reasoning.
 
     Beyond the two/three-way Claude cross-validation described above, this
     now also orchestrates the rest of the multi-signal pipeline built in
@@ -6801,26 +6818,30 @@ def read_score_notes_claude(
                 print(f"[read_score_notes_claude] Audiveris dispatch for row "
                       f"{(page_idx, row_idx)} failed: {e}")
 
-    # Fire all three independent reads NOW, in parallel, rather than two
-    # sequentially and a third only after confirming A and B disagree. The
-    # old sequential-then-conditional shape cost A+B+C summed in wall time
-    # on any score where a third read is needed — and on a real production
-    # take, A, B, and C disagreed with each other on EVERY measure (51/51),
-    # not a rare case, so the "common case only costs 2x" framing in this
-    # function's own docstring did not hold for that take. Running all
-    # three concurrently costs max(A,B,C) instead of A+B+C — confirmed on
-    # that same take's real timings (A=2m09s, B=3m41s, C=4m47s): roughly
-    # 4m47s instead of 10m37s. The tradeoff: a score where A and B actually
-    # agree now always pays for a third Claude vision call it ends up
-    # discarding, trading money for latency — accepted deliberately (see
-    # CHANGELOG/AGENT_TASKS, 2026-10-09 speed pass) rather than assumed.
-    # future_c is retrieved (or discarded via _read_pool.shutdown below)
-    # further down, at the exact point the old code used to dispatch it.
+    # Reverted 2026-11-29 (P0 cost directive): fire A and B first, dispatch
+    # C only after confirming A and B actually disagree, instead of always
+    # firing all three up front. The 2026-10-09 "fire all three" change
+    # (see CHANGELOG/AGENT_TASKS for that pass) traded money for latency on
+    # purpose — "a score where A and B agree now always pays for a third
+    # Claude vision call it ends up discarding" was an accepted cost at the
+    # time. That trade is no longer affordable: a real production probe of
+    # this exact function (modal_worker/probe_result_2243.json) measured
+    # $0.98-$1.11 for ONE piece, and Gemini+coaching alone already spend
+    # ~92% of the $0.25 hard per-take ceiling — there is no room left to
+    # pay for a third read that two-thirds of the time (whenever A and B
+    # agree) is never even used. Every real eagerly-dispatched future_c
+    # was paid for the moment .submit() ran, whether or not its result was
+    # ever read — shutdown(wait=False) stops this function from BLOCKING
+    # on it, it does not refund it. Dispatching C only when disagreements
+    # are actually found (further down, at the exact point the pre-
+    # 2026-10-09 code used to) restores that savings at the cost of paying
+    # the latency back (A+B+C summed, not max(A,B,C)) on a genuinely
+    # disagreement-heavy piece — accepted deliberately now that dollar
+    # cost, not wall time, is the binding constraint.
     from concurrent.futures import ThreadPoolExecutor
-    _read_pool = ThreadPoolExecutor(max_workers=3)
+    _read_pool = ThreadPoolExecutor(max_workers=2)
     future_a = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
     future_b = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
-    future_c = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
     read_a = future_a.result()
     read_b = future_b.result()
 
@@ -6832,9 +6853,11 @@ def read_score_notes_claude(
     # M2: this early return happens BEFORE we collect Audiveris results —
     # on a total-failure read there is no use for them, and there is no
     # reason to block waiting on Modal handles this function is about to
-    # discard anyway. future_c is already running in the background
-    # regardless (its cost was paid the moment it was submitted above) —
-    # shutdown(wait=False) just stops THIS function from blocking on it.
+    # discard anyway. future_c is never dispatched in this branch (both
+    # of the first two reads already failed outright — a third opinion
+    # wouldn't change "nothing to compare"), so this shutdown has nothing
+    # real left to stop; it's just the symmetric cleanup every other exit
+    # from this pool already does.
     if read_a.get("error") and read_b.get("error"):
         _read_pool.shutdown(wait=False)
         return read_a
@@ -6912,10 +6935,10 @@ def read_score_notes_claude(
                   f"{max(by_number_b) if by_number_b else None}, "
                   f"both={len(both)}; disagreement cause: {len(content_diff)} content, "
                   f"{len(coverage_only)} coverage-only {coverage_only[:20]}")
-            # Already running since this function's very first lines — just
-            # collect it instead of dispatching it now (see the dispatch
-            # comment above for why firing it eagerly saves the A+B+C wall
-            # time that used to stack up only on this branch).
+            # Only dispatched now, having confirmed it's actually needed —
+            # see the dispatch comment above this function's pool creation
+            # for why this no longer fires eagerly alongside A and B.
+            future_c = _read_pool.submit(_read_score_notes_claude_once, pages, prepared_pages, start_measure, instrument, time_sig, anthropic_api_key, budget)
             read_c = future_c.result()
             _read_pool.shutdown(wait=False)
             by_number_c = {m["number"]: m for m in read_c.get("measures", [])} if not read_c.get("error") else {}

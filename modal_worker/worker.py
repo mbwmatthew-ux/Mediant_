@@ -4382,12 +4382,25 @@ def _technique_visual_guidance(instrument: str) -> str:
 
 
 def get_measure_positions_gemini(
-    score_bytes: bytes, score_mime: str, api_key: str
+    score_bytes: bytes, score_mime: str, api_key: str,
+    budget: "PaidCallBudget | None" = None,
 ) -> dict[int, tuple[float, float]]:
     """
     Send the score image to Gemini and ask for the center (x_pct, y_pct) of each
     visible measure, where 0,0 = top-left and 100,100 = bottom-right of the image.
     Returns {measure_number: (x_pct, y_pct)} — empty dict on any failure.
+
+    `budget` was missing entirely until the P0 cost-reduction pass
+    (2026-11-29): this is a REAL paid Gemini call (one per page for a
+    multi-page score), but it went out through its own raw httpx POST,
+    bypassing reserve_gemini_call_budget/PaidCallBudget completely — not
+    counted against the per-take $0.25 ceiling, and never logged with a
+    `[cost]` line, so it was invisible to both the admission gate AND to
+    any later accounting of what a take actually cost. Wired through the
+    exact same reserve/settle pattern evaluate_with_gemini already uses;
+    a budget-exhausted call fails closed to {} — the same empty-dict
+    contract this function already has for every other failure mode, so
+    no new shape for callers to handle.
     """
     import httpx, base64, json as _json
     prompt = (
@@ -4404,6 +4417,11 @@ def get_measure_positions_gemini(
         {"inlineData": {"mimeType": score_mime, "data": b64}},
         {"text": prompt},
     ]
+    _reserved_usd, _budget_ok = reserve_gemini_call_budget(
+        parts, "gemini-2.5-flash", api_key, max_output_tokens=2048, budget=budget)
+    if not _budget_ok:
+        print("[measure_positions] paid-call budget exhausted or uncountable — declining to call")
+        return {}
     try:
         with httpx.Client(timeout=30) as client:
             resp = client.post(
@@ -4415,8 +4433,17 @@ def get_measure_positions_gemini(
             )
         if not resp.is_success:
             print(f"[measure_positions] HTTP {resp.status_code}")
+            if budget is not None:
+                budget.settle(_reserved_usd, 0.0)  # transient failure -- nothing billed
             return {}
         data = resp.json()
+        if budget is not None:
+            _usage = data.get("usageMetadata") or {}
+            budget.settle(_reserved_usd, actual_gemini_call_cost_usd(
+                _usage.get("promptTokenCount", 0), _usage.get("candidatesTokenCount", 0)))
+            print(f"[cost] get_measure_positions_gemini model=gemini-2.5-flash "
+                  f"input_tokens={_usage.get('promptTokenCount', 0)} "
+                  f"output_tokens={_usage.get('candidatesTokenCount', 0)}")
         resp_parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         text = next((p["text"] for p in resp_parts if "text" in p), "")
         text = text.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
@@ -12136,7 +12163,7 @@ def run_full_analysis(payload: dict) -> None:
             # meaningful inside its own page's frame.
             if kind == "visual" and gemini_key and s.get("measures"):
                 if len(pages) == 1:
-                    positions = get_measure_positions_gemini(pages[0][0], pages[0][1], gemini_key)
+                    positions = get_measure_positions_gemini(pages[0][0], pages[0][1], gemini_key, budget=paid_call_budget)
                     for m in s["measures"]:
                         pos = positions.get(m["number"])
                         if pos:
@@ -12144,7 +12171,7 @@ def run_full_analysis(payload: dict) -> None:
                 else:
                     positions_by_page: dict[int, dict[int, tuple[float, float]]] = {}
                     for idx, (pg_bytes, pg_mime) in enumerate(pages, start=1):
-                        positions = get_measure_positions_gemini(pg_bytes, pg_mime, gemini_key)
+                        positions = get_measure_positions_gemini(pg_bytes, pg_mime, gemini_key, budget=paid_call_budget)
                         if positions:
                             positions_by_page[idx] = positions
                     for m in s["measures"]:

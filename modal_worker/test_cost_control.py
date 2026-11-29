@@ -712,6 +712,37 @@ finally:
     sys.modules["httpx"].Client = _orig_httpx_client
     COUNT_TOKENS_CONFIG["input_tokens"] = 1200  # restore the file's own default
 
+# ── 12. get_measure_positions_gemini was a REAL paid Gemini call with NO ──
+# budget wiring at all (its own raw httpx POST bypassed reserve_gemini_call_
+# budget/PaidCallBudget entirely) -- invisible to both the admission gate
+# and any later accounting of what a take actually cost. P0 cost directive
+# fix: wired through the same reserve/settle pattern evaluate_with_gemini
+# already uses. Reuses the module-level Gemini fake (GEMINI_CALL_COUNT /
+# GEMINI_COUNT_CONFIG / _FakeHttpxClient) already active on sys.modules["httpx"].
+GEMINI_CALL_COUNT["count_tokens"] = 0
+GEMINI_CALL_COUNT["generate"] = 0
+GEMINI_COUNT_CONFIG["should_fail"] = False
+
+exhausted_budget = w.PaidCallBudget(0.0)
+positions_blocked = w.get_measure_positions_gemini(b"fake-page-bytes", "image/jpeg", "fake-key", budget=exhausted_budget)
+check("get_measure_positions_gemini: a budget-exhausted call fails closed to {} "
+      "(same empty-dict contract as every other failure mode here)",
+      "{}", positions_blocked == {}, str(positions_blocked))
+check("get_measure_positions_gemini: an exhausted budget makes zero real generate calls",
+      "generate calls=0", GEMINI_CALL_COUNT["generate"] == 0, f"got {GEMINI_CALL_COUNT['generate']}")
+
+funded_budget = w.PaidCallBudget(10.0)
+w.get_measure_positions_gemini(b"fake-page-bytes", "image/jpeg", "fake-key", budget=funded_budget)
+check("get_measure_positions_gemini: a funded budget lets the real call proceed",
+      "generate calls=1", GEMINI_CALL_COUNT["generate"] == 1, f"got {GEMINI_CALL_COUNT['generate']}")
+check("get_measure_positions_gemini: the budget was actually debited for this call "
+      "(it is no longer invisible to per-take accounting)",
+      "< $10.00 remaining", funded_budget.remaining_usd() < 10.0,
+      f"remaining=${funded_budget.remaining_usd():.4f}")
+check("get_measure_positions_gemini: budget=None (no tracking) behaves exactly as before",
+      "no crash", w.get_measure_positions_gemini(b"fake-page-bytes", "image/jpeg", "fake-key") is not None,
+      "")
+
 # ── report ──
 width = max(len(r[0]) for r in ROWS) + 2
 print("\n" + "=" * (width + 40))

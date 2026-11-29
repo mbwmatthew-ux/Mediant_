@@ -6245,6 +6245,120 @@ def test_detect_suspect_rest_gaps_ignores_audiveris_failure():
           suspect == [], str(suspect))
 
 
+def test_read_score_notes_claude_recovers_a_systematically_omitted_passage():
+    print("\n[162g] END-TO-END: read_score_notes_claude actually RECOVERS real "
+          "notes a systematic multirest-miscount silently omitted, via the new "
+          "targeted re-verification call — not just flags them for a human")
+    from unittest.mock import patch, MagicMock
+    import types, json as _json
+
+    def claude_omits_9_through_14():
+        # All three independent reads agree: measures 1-14 are rest. The real
+        # page has an 8-measure rest (1-8) then real notes (9-14) — exactly
+        # the Home Alone Pt. 2 production case.
+        return {"measures": [
+            {"number": 15, "page": 1, "row": 1,
+             "notes": [{"pitch": "C4", "is_rest": False, "beat": 1.0, "duration_beats": 4.0}]},
+            {"number": 16, "page": 1, "row": 1,
+             "notes": [{"pitch": "C4", "is_rest": False, "beat": 1.0, "duration_beats": 4.0}]},
+        ], "key_signature": None, "time_signature": "4/4", "tempo_marking": None}
+
+    fake_prepared_pages = [{"page_mime": "image/jpeg", "page_bytes": b"page1",
+                             "rows": [{"row_bytes": b"row1-crop", "readability": {"quality": "good"},
+                                       "segmentation": {"measures": [], "confidence": 0.0}}]}]
+    audiveris_row_result = {"measures": (
+        [{"number": i, "notes": [{"pitch": None, "is_rest": True}]} for i in range(1, 9)]
+        + [{"number": i, "notes": [{"pitch": "D4", "is_rest": False}]} for i in range(9, 15)]
+    ), "source": "audiveris"}
+
+    # Fakes the targeted resolve_suspected_rest_gap call: confirms real notes
+    # for ALL six suspect measures (9-14) in one response.
+    class _FakeStream:
+        def __init__(self, payload): self._payload = payload
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get_final_message(self):
+            return types.SimpleNamespace(
+                content=[types.SimpleNamespace(type="text", text=self._payload)], stop_reason="end_turn")
+
+    class _FakeMessages:
+        def stream(self, **kw):
+            return _FakeStream(_json.dumps({"measures": [
+                {"number": n, "notes": [{"p": "D4", "b": 1.0, "d": 4.0}]} for n in range(9, 15)
+            ]}))
+
+    class _FakeAnthropicClient:
+        def __init__(self, **kw): self.messages = _FakeMessages()
+
+    import anthropic as _ac
+    _orig = _ac.Anthropic
+    _ac.Anthropic = _FakeAnthropicClient
+    try:
+        with patch.object(w, "_prepare_score_rows", return_value=fake_prepared_pages), \
+             patch.object(w.run_audiveris_on_row, "spawn",
+                          return_value=MagicMock(get=MagicMock(return_value=audiveris_row_result))), \
+             patch.object(w, "_read_score_notes_claude_once",
+                          side_effect=lambda *a, **kw: claude_omits_9_through_14()):
+            result = w.read_score_notes_claude([(b"page1", "image/jpeg")], 1, "Clarinet", "4/4", "fake-key")
+    finally:
+        _ac.Anthropic = _orig
+
+    numbers_present = sorted(m["number"] for m in result["measures"])
+    check("the six silently-omitted measures (9-14) are now present in the result",
+          all(n in numbers_present for n in range(9, 15)), str(numbers_present))
+    recovered = {m["number"]: m for m in result["measures"] if m["number"] in range(9, 15)}
+    check("the recovered measures carry REAL notes, not rests — this is the actual fix, "
+          "not just a warning",
+          all(not recovered[n]["notes"][0]["is_rest"] for n in range(9, 15)), str(recovered))
+    check("nothing is left in suspected_omitted_measures — the recovery, not a human, "
+          "resolved it",
+          result.get("suspected_omitted_measures") == [], str(result.get("suspected_omitted_measures")))
+
+
+def test_read_score_notes_claude_keeps_flag_when_recovery_cannot_confirm():
+    print("\n[162h] when the targeted re-verification call itself fails (or can't "
+          "confirm), the suspect measures stay OUT of the score and flagged for "
+          "human review — never fabricated just because a human has to look")
+    from unittest.mock import patch, MagicMock
+
+    def claude_omits_9_through_14():
+        return {"measures": [
+            {"number": 15, "page": 1, "row": 1,
+             "notes": [{"pitch": "C4", "is_rest": False, "beat": 1.0, "duration_beats": 4.0}]},
+        ], "key_signature": None, "time_signature": "4/4", "tempo_marking": None}
+
+    fake_prepared_pages = [{"page_mime": "image/jpeg", "page_bytes": b"page1",
+                             "rows": [{"row_bytes": b"row1-crop", "readability": {"quality": "good"},
+                                       "segmentation": {"measures": [], "confidence": 0.0}}]}]
+    audiveris_row_result = {"measures": (
+        [{"number": i, "notes": [{"pitch": None, "is_rest": True}]} for i in range(1, 9)]
+        + [{"number": i, "notes": [{"pitch": "D4", "is_rest": False}]} for i in range(9, 15)]
+    ), "source": "audiveris"}
+
+    import anthropic as _ac
+    _orig = _ac.Anthropic
+
+    class _RaisingClient:
+        def __init__(self, **kw): raise RuntimeError("no API key configured")
+    _ac.Anthropic = _RaisingClient
+    try:
+        with patch.object(w, "_prepare_score_rows", return_value=fake_prepared_pages), \
+             patch.object(w.run_audiveris_on_row, "spawn",
+                          return_value=MagicMock(get=MagicMock(return_value=audiveris_row_result))), \
+             patch.object(w, "_read_score_notes_claude_once",
+                          side_effect=lambda *a, **kw: claude_omits_9_through_14()):
+            result = w.read_score_notes_claude([(b"page1", "image/jpeg")], 1, "Clarinet", "4/4", "fake-key")
+    finally:
+        _ac.Anthropic = _orig
+
+    numbers_present = sorted(m["number"] for m in result["measures"])
+    check("no fabricated measures were inserted when recovery failed",
+          not any(n in numbers_present for n in range(9, 15)), str(numbers_present))
+    check("all six measures remain flagged for human review",
+          sorted(result.get("suspected_omitted_measures") or []) == [9, 10, 11, 12, 13, 14],
+          str(result.get("suspected_omitted_measures")))
+
+
 def test_read_score_notes_claude_dispatches_audiveris_per_row():
     print("\n[163] read_score_notes_claude dispatches one Audiveris call per raster "
           "row and collects results before the function returns, but never for a PDF page")
@@ -7636,6 +7750,8 @@ def main():
               test_detect_suspect_rest_gaps_no_false_positive_on_real_multirest,
               test_detect_suspect_rest_gaps_checks_a_row_claude_said_nothing_about,
               test_detect_suspect_rest_gaps_ignores_audiveris_failure,
+              test_read_score_notes_claude_recovers_a_systematically_omitted_passage,
+              test_read_score_notes_claude_keeps_flag_when_recovery_cannot_confirm,
               test_read_score_notes_claude_dispatches_audiveris_per_row,
               test_read_score_notes_claude_audiveris_breaks_a_genuine_tie,
               test_read_score_notes_claude_audiveris_tie_break_declines_when_no_match,

@@ -6554,6 +6554,110 @@ def _detect_suspect_rest_gaps(
     return suspect
 
 
+def _recover_suspected_rest_gaps(
+    claude_numbers_by_row: dict[tuple[int, int], list[int]],
+    audiveris_by_row: dict[tuple[int, int], dict],
+    start_measure: int,
+    prepared_pages: list[dict],
+    instrument: str, time_sig: str, anthropic_api_key: str,
+    budget: "PaidCallBudget | None" = None,
+    max_calls: int = 3,
+) -> tuple[list[dict], list[int]]:
+    """
+    Attempts to resolve what _detect_suspect_rest_gaps flags, via one
+    targeted resolve_suspected_rest_gap call PER AFFECTED ROW (every
+    suspect number in the same row shares one call, not one call each).
+
+    Walks rows the same way _detect_suspect_rest_gaps does (duplicated
+    rather than sharing a helper — the two need different outputs at
+    different points in the walk, and this file already accepts this
+    kind of duplication elsewhere for the same reason: see
+    page_omr_adapter.py's copied-verbatim otsu/binarize comment).
+
+    Returns (recovered_measures, still_suspect):
+      - recovered_measures: [{"number", "notes", "page", "row"}, ...] for
+        every suspect number the targeted call confidently determined —
+        whether that determination is real notes (recovered content to
+        splice into the score) or a confirmed rest (the targeted
+        re-read agrees with the original omission; trusted, not
+        re-flagged). Never fabricated: only ever a number the call
+        itself returned and that revalidated.
+      - still_suspect: every originally-flagged number this function
+        could not confirm (API failure, unparseable response,
+        revalidation failure, missing row-crop bytes, or the max_calls
+        cap reached) — these get no new measure dict; the caller's
+        existing "suspected_omitted_measures" warning stays in place
+        for them, unchanged from before this function existed.
+    """
+    recovered_measures: list[dict] = []
+    still_suspect: list[int] = []
+    calls_made = 0
+
+    all_row_keys = set(claude_numbers_by_row) | set(audiveris_by_row)
+    rows_in_order = sorted(all_row_keys, key=lambda k: (k[0], -1 if k[1] is None else k[1]))
+
+    expected_row_start = start_measure
+    for row_key in rows_in_order:
+        page_idx, row_idx = row_key
+        numbers = sorted(claude_numbers_by_row.get(row_key, []))
+        audiveris_result = audiveris_by_row.get(row_key)
+        audiveris_measures = (audiveris_result.get("measures") or []
+                              if audiveris_result and not audiveris_result.get("error") else [])
+
+        row_start_for_gap = expected_row_start
+        if numbers:
+            gap_len = numbers[0] - row_start_for_gap
+            span = range(min(gap_len, len(audiveris_measures))) if gap_len > 0 else range(0)
+            expected_row_start = numbers[-1] + 1
+        elif audiveris_measures:
+            span = range(len(audiveris_measures))
+            expected_row_start += len(audiveris_measures)
+        else:
+            continue
+
+        row_suspects: list[int] = []
+        row_candidates: dict[int, dict] = {}
+        for pos in span:
+            am = audiveris_measures[pos]
+            if any(not n.get("is_rest") for n in am.get("notes", [])):
+                number = row_start_for_gap + pos
+                row_suspects.append(number)
+                row_candidates[number] = am
+
+        if not row_suspects:
+            continue
+
+        if calls_made >= max_calls:
+            still_suspect.extend(row_suspects)
+            continue
+
+        row_bytes = None
+        if row_idx is not None and 0 <= page_idx - 1 < len(prepared_pages):
+            prepared_rows = prepared_pages[page_idx - 1]["rows"]
+            if 0 <= row_idx - 1 < len(prepared_rows):
+                row_bytes = prepared_rows[row_idx - 1].get("row_bytes")
+        if row_bytes is None:
+            print(f"[_recover_suspected_rest_gaps] row {row_key} has suspects "
+                  f"{row_suspects} but no usable row crop — leaving flagged")
+            still_suspect.extend(row_suspects)
+            continue
+
+        calls_made += 1
+        resolved = resolve_suspected_rest_gap(
+            row_bytes, row_suspects, row_candidates,
+            instrument, time_sig, anthropic_api_key, budget=budget)
+        for number in row_suspects:
+            if number in resolved:
+                recovered_measures.append({
+                    **resolved[number], "number": number,
+                    "page": page_idx, "row": row_idx,
+                })
+            else:
+                still_suspect.append(number)
+
+    return recovered_measures, still_suspect
+
+
 # Page-omr/copista source values — the only value either adapter's success
 # path ever sets ("page_omr"/"copista"); a failed read never sets "source"
 # at all (see score_pages_with_page_omr's and score_pages_with_copista's
@@ -7208,12 +7312,25 @@ def read_score_notes_claude(
     # on-the-same-mistake omissions the disagreement-based reconciliation
     # above cannot see. Uses claude_numbers_by_row / audiveris_by_row,
     # already computed earlier in this function for the tie-break and
-    # fusion steps — no new Claude or Audiveris calls.
-    suspected_omitted = _detect_suspect_rest_gaps(claude_numbers_by_row, audiveris_by_row, start_measure)
+    # fusion steps — no new Audiveris calls. _recover_suspected_rest_gaps
+    # attempts an actual fix (a bounded, targeted re-verification call per
+    # affected row), not just a flag — see its own docstring for why this
+    # is safe: the task shape asks for an explicit answer per enumerated
+    # measure number instead of inferring rest-by-omission, closing the
+    # exact loophole that let every original read agree on the same gap.
+    recovered_measures, suspected_omitted = _recover_suspected_rest_gaps(
+        claude_numbers_by_row, audiveris_by_row, start_measure, prepared_pages,
+        instrument, resolved_time_sig, anthropic_api_key, budget=budget)
+    if recovered_measures:
+        print(f"[read_score_notes_claude] recovered {len(recovered_measures)} "
+              f"measure(s) a targeted re-read confirmed were silently omitted: "
+              f"{[m['number'] for m in recovered_measures]}")
+        base_result["measures"] = sorted(
+            base_result["measures"] + recovered_measures, key=lambda m: m["number"])
     if suspected_omitted:
-        print(f"[read_score_notes_claude] {len(suspected_omitted)} measure(s) look "
-              f"like they may have been silently omitted as rest, but Audiveris "
-              f"independently found real notes there: {suspected_omitted}")
+        print(f"[read_score_notes_claude] {len(suspected_omitted)} measure(s) still look "
+              f"like they may have been silently omitted as rest, but could not be "
+              f"confirmed by a targeted re-read: {suspected_omitted}")
     base_result["suspected_omitted_measures"] = suspected_omitted
     return base_result
 
@@ -8122,6 +8239,159 @@ If matched_candidate is not null, "notes" may be empty — the matched candidate
             budget.settle(_reserved_usd, 0.0)
         return {**candidates[0], "unresolved": True,
                 "issues": [f"resolution call failed: {e}"]}
+
+
+def resolve_suspected_rest_gap(
+    row_crop_bytes: bytes,
+    suspect_numbers: list[int],
+    audiveris_candidates: dict[int, dict],
+    instrument: str, time_sig: str, anthropic_api_key: str,
+    budget: "PaidCallBudget | None" = None,
+) -> dict[int, dict]:
+    """
+    Targeted re-verification for the measure numbers _detect_suspect_rest_gaps
+    flags (see its docstring for the failure this exists to catch: every
+    independent Claude read agreeing to omit a range that actually has
+    real notes, extending a genuine multirest further than it really goes).
+
+    Deliberately NOT a reuse of resolve_measure_disagreement, even though
+    the shape rhymes: that function needs a TIGHT single-measure crop,
+    positionally indexed against a segmentation crop list — and
+    align_claude_to_measure_crops's own docstring already explains why
+    that positional indexing cannot be trusted inside a misjudged
+    multirest region (barline-detection segmentation can lose exactly
+    the same barlines the OCR/Claude read did, for the same reason, so a
+    crop meant for measure 11 can silently be measure 9's). Using the
+    WHOLE ROW crop sidesteps that entirely — no per-measure positional
+    indexing, nothing to misalign.
+
+    The task shape is also deliberately different from the original
+    read: that prompt infers rest-measure numbers by OMISSION (see
+    read_score_notes_claude's own prompt, rule 3) — the exact mechanism
+    that let every read agree on the same wrong gap. This prompt instead
+    asks for an EXPLICIT yes/no per enumerated measure number, with
+    Audiveris's own (possibly wrong) read offered as a candidate to
+    verify against, not to trust — closing the loophole a plausible,
+    confident omission can slip through.
+
+    Returns {measure_number: {"notes": [...]}} — ONLY for numbers the
+    model could confidently answer for (whether that answer is real
+    notes or a confirmed rest; both are a real determination, not a
+    fabrication). A number from suspect_numbers that is ABSENT from the
+    return means this call could not determine it (API failure,
+    unparseable response, or the model simply didn't answer for it) —
+    the caller's existing suspicion flag for that number must stay in
+    place, unchanged, for human review. Never raises, never invents a
+    pitch, duration, or rest length for a number it could not confirm.
+    """
+    import base64, anthropic as ac
+
+    if not suspect_numbers:
+        return {}
+
+    b64 = base64.b64encode(row_crop_bytes).decode()
+    candidates_text = "\n".join(
+        f"Measure {n}: " + (", ".join(
+            f"{note.get('pitch') or 'rest'}@beat{note.get('beat')}for{note.get('duration_beats')}beats"
+            for note in audiveris_candidates.get(n, {}).get("notes", [])
+        ) or "rest")
+        for n in sorted(suspect_numbers)
+    )
+    numbers_list = ", ".join(str(n) for n in sorted(suspect_numbers))
+
+    prompt = f"""You are an expert music engraver verifying specific measures for a {instrument} part, cropped from one line of a printed page.
+
+An earlier reading of this same line believed measure(s) {numbers_list} were entirely silent — part of a longer multirest than they actually are. A SEPARATE, independent recognition pass found what might be real notes there instead. Look carefully at exactly these measure(s), counting from the printed measure numbers on the page, and determine for each one whether it is truly rest or has real notes.
+
+The independent pass's own reading, for comparison only — it may be wrong, verify it against what's actually printed, don't just copy it:
+{candidates_text}
+
+Time signature: {time_sig}.
+
+You MUST answer for EVERY measure number listed above ({numbers_list}), even any you conclude are truly rest — this is the one case where a rest measure must be reported explicitly, not omitted.
+
+Return JSON only (no markdown):
+{{"measures": [{{"number": {sorted(suspect_numbers)[0]}, "notes": [{{"p": "D3", "b": 1.0, "d": 1.5}}]}}, {{"number": {sorted(suspect_numbers)[-1]}, "notes": [{{"r": true, "b": 1.0, "d": 2.0}}]}}]}}"""
+
+    try:
+        client = ac.Anthropic(api_key=anthropic_api_key)
+    except Exception as e:
+        print(f"[resolve_suspected_rest_gap] failed: {e}")
+        return {}
+
+    _messages = [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+        {"type": "text", "text": prompt},
+    ]}]
+    _reserved_usd, _budget_ok = reserve_claude_call_budget(
+        client, "claude-sonnet-5", _messages, max_output_tokens=2000, budget=budget)
+    if not _budget_ok:
+        print("[resolve_suspected_rest_gap] paid-call budget exhausted or uncountable — declining to call")
+        return {}
+
+    try:
+        with client.messages.stream(
+            model="claude-sonnet-5",
+            max_tokens=2000,
+            messages=_messages,
+        ) as stream:
+            msg = stream.get_final_message()
+        usage = getattr(msg, "usage", None)
+        if usage is not None:
+            print(f"[cost] resolve_suspected_rest_gap model={msg.model} "
+                  f"input_tokens={usage.input_tokens} output_tokens={usage.output_tokens}")
+            if budget is not None:
+                budget.settle(_reserved_usd, actual_claude_call_cost_usd(
+                    usage.input_tokens, usage.output_tokens))
+        elif budget is not None:
+            budget.settle(_reserved_usd, 0.0)
+
+        raw = "".join(block.text for block in msg.content if block.type == "text")
+        parsed = extract_json_object(raw) or {}
+        returned_measures = parsed.get("measures")
+        if not isinstance(returned_measures, list):
+            return {}
+
+        def _norm_note(n: dict) -> dict:
+            return {
+                "pitch": n.get("pitch") or n.get("p"),
+                "is_rest": bool(n.get("is_rest") or n.get("r") or False),
+                "beat": n.get("beat") if n.get("beat") is not None else n.get("b"),
+                "duration_beats": n.get("duration_beats") if n.get("duration_beats") is not None else n.get("d"),
+            }
+
+        resolved: dict[int, dict] = {}
+        for m in returned_measures:
+            number = m.get("number")
+            if not isinstance(number, int) or number not in suspect_numbers:
+                continue
+            notes = m.get("notes")
+            if not isinstance(notes, list):
+                continue
+            candidate = {"notes": [_norm_note(n) for n in notes] if notes else
+                         [{"pitch": None, "is_rest": True, "beat": 1.0, "duration_beats": None}]}
+            # Re-validate exactly like resolve_measure_disagreement: a
+            # determination that doesn't hold up deterministically has not
+            # actually resolved anything. is_first/is_last intentionally
+            # omitted here (always False) — a suspected rest-gap, by
+            # definition, lies strictly AFTER a multirest this read itself
+            # produced a later measure number for, so it is never the
+            # piece's true first measure; closer to real risk of a false
+            # "invalid" on an ordinary interior bar than of masking a
+            # legitimate pickup/final-bar exemption.
+            recheck = validate_measure(candidate, instrument, time_sig,
+                                        is_first_measure=False, is_last_measure=False)
+            if recheck["valid"]:
+                resolved[number] = candidate
+            else:
+                print(f"[resolve_suspected_rest_gap] m.{number}: targeted re-read did not "
+                      f"revalidate ({recheck['issues']}) — leaving it flagged, not guessing")
+        return resolved
+    except Exception as e:
+        print(f"[resolve_suspected_rest_gap] failed: {e}")
+        if budget is not None and _reserved_usd:
+            budget.settle(_reserved_usd, 0.0)
+        return {}
 
 
 # Sounding pitch relative to WRITTEN pitch, in semitones. Keep in sync with

@@ -1,5 +1,11 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-29 — Two real bugs from first live use, both fixed and deployed
+
+- **"Re-analyze this performance now" did nothing visible.** It fired a fire-and-forget call and closed the modal in the same tick; the only feedback (loading/success/error) went to the coach chat, invisible right after a modal closes. Split into a fast, awaited kickoff (errors now show inline in the modal, matching every other action there) and the existing slow background poll-to-completion (still chat-reported — it can take minutes). `src/pages/Analysis.jsx`, `src/components/ScoreCorrectionModal.jsx`. Commit `64af899`.
+- **Real OMR bug, found via a real user's actual take**: downloaded and visually inspected the uploaded photo (Home Alone Pt. 2) — a genuine 8-measure rest is followed immediately by 6 measures of real notes, and all three independent Claude score reads agreed to misjudge the rest as 14 measures instead of 8 (a correlated mistake, not noise the existing disagreement-based reconciliation can catch). Added `_detect_suspect_rest_gaps` (`modal_worker/worker.py`): cross-checks Claude's inferred rest gaps against Audiveris's independent row-local read for real non-rest content — detection only, never fabricates notes/durations. Flows through existing plumbing (`score_cache` → `preview-score`) with zero new backend wiring; added a specific warning banner naming the suspect measures to `ScoreReviewModal.jsx` (the existing mandatory review screen). 4 new tests reproducing the real case plus a no-false-positive case; 905/905 total. Commit `06774c0`. Deployed: `modal deploy` + Vercel.
+- Also pushed this session's full local history (20 commits, `42403ed..06774c0`) to `origin/main` — it had never been pushed; GitHub and the live site were silently out of sync. Reviewed for secrets/scope first (none found); confirmed safe fast-forward, no force-push.
+
 ## 2026-11-28 (3) — Score-correction frontend deployed to production (getmediant.com)
 
 - Discovered the backend-only deploy in the previous entry wasn't enough: this session's entire local `main` (16 commits) had never reached GitHub — `origin/main` was still at `42403ed`, so Vercel's GitHub-integration auto-deploy had nothing new to build, and getmediant.com was serving frontend code from before any of this session's work, including the correction UI.

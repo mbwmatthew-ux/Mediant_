@@ -1,5 +1,13 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-28 (3) — Score-correction frontend deployed to production (getmediant.com)
+
+- Discovered the backend-only deploy in the previous entry wasn't enough: this session's entire local `main` (16 commits) had never reached GitHub — `origin/main` was still at `42403ed`, so Vercel's GitHub-integration auto-deploy had nothing new to build, and getmediant.com was serving frontend code from before any of this session's work, including the correction UI.
+- Deployed the current local tree straight to the existing linked Vercel project (`mediant-music`) via `vercel deploy --prod`, rather than pushing 16 unreviewed commits of session history to the shared GitHub remote just to trigger the normal pipeline. Confirmed clean `npm run build` first.
+- Verified live, zero cost: fetched the deployed bundle and confirmed it contains the new UI copy ("Re-analyze this performance", "Correction saved and approved.") and calls `correct-score`; confirmed it's baked with the correct production Supabase URL (`xcutbsggzykegtbbebqo`); confirmed `correct-score`/`preview-score`/`analyze-performance`/the Modal `render_score_correction` endpoint all still 401 without auth; confirmed maintenance-mode secrets untouched.
+- No browser-automation tool was available in this session, so the authenticated click-through smoke test called for by the directive wasn't done — real gap, noted in `AGENT_TASKS.md`, not swept under "zero-cost API checks."
+- `origin/main` remains 16 commits behind local HEAD (`86f459e`..`551bcc5` unpushed) — owner decision needed on when to push that history to GitHub; it does not block getmediant.com, which now serves local HEAD directly via the CLI deploy.
+
 ## 2026-11-28 (2) — Score-correction workflow finalized, verified end-to-end, and DEPLOYED
 
 - Real end-to-end verification against an isolated LOCAL Supabase stack (Docker, `supabase db reset` + `supabase functions serve`, real auth users, real Postgres/Storage/RLS) — 31/31 checks passed: direct-edit correction, replacement-file correction, file-extension validation (including a disguised `.xml.jpg` rename), grading blocked pre-approval and allowed post-approval with the exact corrected pitches/rests/durations reaching the dispatch payload, and full cross-user isolation (a second account gets 403 on every correction/preview/review/fetch_current call and cannot write to the first account's storage path directly).

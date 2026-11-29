@@ -183,6 +183,19 @@ export default function ScoreCorrectionModal({
     }
   }
 
+  async function handleReanalyzeClick() {
+    setBusy(true)
+    setErrorMsg('')
+    try {
+      await onReanalyze?.()
+      onCorrected?.()
+    } catch (err) {
+      setErrorMsg(err.message || 'Could not start re-analysis.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function confirmApproved() {
     setBusy(true)
     setErrorMsg('')
@@ -329,9 +342,9 @@ export default function ScoreCorrectionModal({
             </p>
             {canReanalyze ? (
               <div className={styles.actions}>
-                <button className={styles.secondaryBtn} onClick={onCorrected}>Done for now</button>
-                <button className={styles.primaryBtn} onClick={() => { onReanalyze?.(); onCorrected?.() }}>
-                  Re-analyze this performance now
+                <button className={styles.secondaryBtn} onClick={onCorrected} disabled={busy}>Done for now</button>
+                <button className={styles.primaryBtn} onClick={handleReanalyzeClick} disabled={busy}>
+                  {busy ? 'Starting…' : 'Re-analyze this performance now'}
                 </button>
               </div>
             ) : (

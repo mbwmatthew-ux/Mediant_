@@ -1598,27 +1598,25 @@ const videoRef    = useRef(null)
   // NEW take in the thread, same as any other submission -- it does not
   // overwrite the current one, since that already-graded result is a
   // real historical record (same posture as every other take here).
-  async function handleReanalyzeExistingRecording() {
-    if (!take?.video_path) return
-    if (isDemoTake || !user?.id) {
-      setChatMessages(prev => [...prev, {
-        role: 'assistant',
-        content: "Re-analysis isn't available in the demo sandbox.",
-      }])
-      return
-    }
+  // Split into a fast "kick off the job" step the correction modal can await
+  // and show an error for inline, and a slow background poll-to-completion
+  // step reported via the coach chat (it can take minutes — too long to hold
+  // a modal open for). Previously this was one function that silently
+  // returned with ZERO visible feedback on its early-exit guards, and its
+  // only feedback channel for everything else was the chat thread, which a
+  // user isn't necessarily looking at right after closing a modal — from
+  // the outside that read as "I clicked it and nothing happened."
+  async function kickoffReanalysis() {
+    if (!take?.video_path) throw new Error('No recording is attached to this take.')
+    if (isDemoTake || !user?.id) throw new Error("Re-analysis isn't available in the demo sandbox.")
+
     playTick()
     setIsReanalyzing(true)
     const nextTakeNum = takesForActiveThread.length + 1
-    setChatMessages(prev => [...prev, {
-      role: 'user', content: 'Re-analyze this performance with the corrected sheet music',
-    }, {
-      role: 'assistant',
-      content: `[Mediant is re-analyzing your recording against the corrected sheet music (Take ${nextTakeNum})... This will take a moment.]`,
-    }])
 
+    let resp
     try {
-      const resp = await fetch(
+      resp = await fetch(
         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/analyze-performance`,
         {
           method:  'POST',
@@ -1641,15 +1639,35 @@ const videoRef    = useRef(null)
           }),
         },
       )
-      if (!resp.ok) {
-        let msg = 'Failed to start re-analysis'
-        try { const b = await resp.json(); if (b?.error) msg = b.error } catch { /* keep */ }
-        throw new Error(msg)
-      }
-      const jobResult = await resp.json()
-      if (jobResult?.error) throw new Error(jobResult.error)
+    } catch {
+      setIsReanalyzing(false)
+      throw new Error('Could not reach Mediant — check your connection and try again.')
+    }
 
-      const jobId = jobResult?.jobId
+    if (!resp.ok) {
+      setIsReanalyzing(false)
+      let msg = 'Failed to start re-analysis'
+      try { const b = await resp.json(); if (b?.error) msg = b.error } catch { /* keep */ }
+      throw new Error(msg)
+    }
+    const jobResult = await resp.json()
+    if (jobResult?.error) {
+      setIsReanalyzing(false)
+      throw new Error(jobResult.error)
+    }
+
+    setChatMessages(prev => [...prev, {
+      role: 'user', content: 'Re-analyze this performance with the corrected sheet music',
+    }, {
+      role: 'assistant',
+      content: `[Mediant is re-analyzing your recording against the corrected sheet music (Take ${nextTakeNum})... This will take a moment — check back here in a minute or two.]`,
+    }])
+
+    pollReanalysisJob(jobResult?.jobId, nextTakeNum)
+  }
+
+  async function pollReanalysisJob(jobId, nextTakeNum) {
+    try {
       let completedTake = null
       for (let i = 0; i < 40; i++) {
         await new Promise(r => setTimeout(r, 4000))
@@ -1661,18 +1679,12 @@ const videoRef    = useRef(null)
         setAllTakes(prev => [completedTake, ...prev])
         setSelectedTakeId(completedTake.id)
         const reply = `Re-analysis complete for Take ${nextTakeNum}! \n\n**New Score: ${completedTake.score}/100**.\n\nThis reflects the corrected sheet music. Here's what Mediant found:\n${completedTake.flags?.map(f => `- **m.${f.measure}${f.measure_end ? `–${f.measure_end}` : ''}**: ${f.title}`).join('\n') || '- No critical issues flagged!'}`
-        setChatMessages(prev => {
-          const clean = prev.slice(0, prev.length - 1)
-          return [...clean, { role: 'assistant', content: reply }]
-        })
+        setChatMessages(prev => [...prev, { role: 'assistant', content: reply }])
       } else {
         throw new Error('Re-analysis polling timed out')
       }
     } catch (err) {
-      setChatMessages(prev => {
-        const clean = prev.slice(0, prev.length - 1)
-        return [...clean, { role: 'assistant', content: `Sorry, re-analysis didn't complete: ${err.message}. Please try again.` }]
-      })
+      setChatMessages(prev => [...prev, { role: 'assistant', content: `Sorry, re-analysis didn't complete: ${err.message}. Please try again.` }])
     } finally {
       setIsReanalyzing(false)
     }
@@ -2863,7 +2875,7 @@ const videoRef    = useRef(null)
           scorePath={take?.score_path || null}
           scorePaths={take?.score_paths?.length ? take.score_paths : null}
           canReanalyze={Boolean(take?.video_path) && !isDemoTake}
-          onReanalyze={handleReanalyzeExistingRecording}
+          onReanalyze={kickoffReanalysis}
           onCorrected={() => setShowScoreCorrection(false)}
           onClose={() => setShowScoreCorrection(false)}
         />

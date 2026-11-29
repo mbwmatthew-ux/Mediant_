@@ -5,7 +5,7 @@
 import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
   computeTranscriptionFingerprint, currentReviewEngineVersion, isMusicXmlReplacementPath,
-  isScoreApprovedForGrading, ownsScorePath, scoreNeedsReview,
+  isScoreApprovedForGrading, ownsScorePath, scoreNeedsReview, shouldCacheScoreParse,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -145,4 +145,36 @@ Deno.test('[Correction] refuses a non-MusicXML extension, including one disguise
   assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.pdf'), false)
   // the real extension is .jpg -- '.xml' only appears mid-filename
   assertEquals(isMusicXmlReplacementPath('user-a/scores/abc-piece.xml.jpg'), false)
+})
+
+// Root-caused live in production (2026-11-29): a budget-exhausted Claude
+// vision re-read returned {measures: [], error: "..."}, which the OLD
+// "unresolvedCount === 0" check alone treated as cacheable (zero
+// measures means zero of them are "unresolved") and it got upserted
+// straight over a student's own prior, manually-corrected transcription
+// for the same score_path -- destroying it permanently, since the upsert
+// only ever writes `parsed_notes`.
+Deno.test('[CacheCorruption] a total failure (error set, zero measures) is never cacheable', () => {
+  assertEquals(shouldCacheScoreParse({ measures: [], error: 'paid-call budget exhausted or uncountable before this score read' }, 0), false)
+})
+
+Deno.test('[CacheCorruption] zero measures with no error set is still never cacheable (nothing useful to serve)', () => {
+  assertEquals(shouldCacheScoreParse({ measures: [] }, 0), false)
+})
+
+Deno.test('[CacheCorruption] a real, fully-resolved parse IS cacheable', () => {
+  assertEquals(shouldCacheScoreParse(SCORE_A, 0), true)
+})
+
+Deno.test('[CacheCorruption] a parse with unresolved measures is still never cacheable, same as before this fix', () => {
+  assertEquals(shouldCacheScoreParse(SCORE_A, 2), false)
+})
+
+Deno.test('[CacheCorruption] null/undefined parsed_notes is never cacheable', () => {
+  assertEquals(shouldCacheScoreParse(null, 0), false)
+  assertEquals(shouldCacheScoreParse(undefined, 0), false)
+})
+
+Deno.test('[CacheCorruption] an error set alongside otherwise-real measures is still never cacheable', () => {
+  assertEquals(shouldCacheScoreParse({ measures: SCORE_A.measures, error: 'partial failure' }, 0), false)
 })

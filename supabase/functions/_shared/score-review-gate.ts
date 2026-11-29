@@ -96,6 +96,28 @@ export function isMusicXmlReplacementPath(path: string): boolean {
   return /\.(musicxml|xml|mxl)$/i.test(path)
 }
 
+// Extracted for testability, and to give analysis-webhook's score_cache
+// write a single, well-tested decision instead of an inline condition.
+// Root-caused live in production: a budget-exhausted re-read came back
+// with parsed_notes = {measures: [], error: "..."}, which passed the OLD
+// "unresolvedCount === 0" check (there were no measures to BE unresolved)
+// and got upserted straight over a student's own prior, manually-corrected
+// transcription for the same score_path — permanently destroying it, since
+// the upsert only ever writes `parsed_notes`. A cache MISS costs one
+// re-read next time; writing a total failure over good data costs the
+// correction itself. unresolvedCount===0 still gates the OTHER case this
+// guard already covered (a parse with some measures left unresolved).
+export function shouldCacheScoreParse(
+  parsedNotes: unknown,
+  unresolvedCount: number,
+): boolean {
+  if (!parsedNotes || typeof parsedNotes !== 'object') return false
+  const notes = parsedNotes as { measures?: unknown[]; error?: unknown }
+  const hasRealMeasures = Array.isArray(notes.measures) && notes.measures.length > 0
+  const isTotalFailure = Boolean(notes.error) || !hasRealMeasures
+  return unresolvedCount === 0 && !isTotalFailure
+}
+
 // Mirrors analyze-performance's own score_cache-eligibility condition
 // exactly (scoreMimeType && /pdf|image/i.test(...)) — this gate must
 // apply to the SAME set of scores that path treats as image/PDF-sourced,

@@ -2,6 +2,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import Anthropic from 'https://esm.sh/@anthropic-ai/sdk@0.30.0'
 import { corsHeaders } from '../_shared/cors.ts'
+import { shouldCacheScoreParse } from '../_shared/score-review-gate.ts'
 
 // ── Practice plan generation ──────────────────────────────────────────────────
 
@@ -203,15 +204,20 @@ serve(async (req: Request) => {
   const unresolvedCount = Number(
     (parsedScoreNotes as { unresolved_measure_count?: number } | null)?.unresolved_measure_count ?? 0
   )
-  if (parsedScoreNotes && scorePath && unresolvedCount === 0) {
+  // See shouldCacheScoreParse's own comment: a TOTAL failure (budget
+  // exhausted, download error, unparseable response) must never overwrite
+  // whatever is already cached under this shared content-hash key — that
+  // bug once destroyed a student's own manually-corrected transcription
+  // in production.
+  if (parsedScoreNotes && scorePath && shouldCacheScoreParse(parsedScoreNotes, unresolvedCount)) {
     admin.from('score_cache')
       .upsert({ score_path: scorePath, parsed_notes: parsedScoreNotes }, { onConflict: 'score_path' })
       .then(() => console.log('[analysis-webhook] score cache written for', scorePath))
       .catch((e: Error) => console.warn('[analysis-webhook] score cache write failed:', e.message))
   } else if (parsedScoreNotes && scorePath) {
     console.log('[analysis-webhook] not caching score parse: '
-      + unresolvedCount + ' unresolved measure(s) — a parse with unresolved '
-      + 'measures must not be written under the shared content-hash cache key')
+      + unresolvedCount + ' unresolved measure(s), or a total failure — '
+      + 'never written under the shared content-hash cache key')
   }
 
   // Generate practice plan with Haiku (fire-and-forget — doesn't block response)

@@ -1,5 +1,15 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-29 (3) — P0: cut real per-take cost, not just its reservation
+
+- Triggered by hitting the exact budget-exhausted failure live (see entry below) while re-analyzing: investigated REAL (not worst-case reservation) cost first. A genuine uncapped production run of `read_score_notes_claude` (`modal_worker/probe_result_2243.json`, documented in `AGENT_TASKS.md`) actually cost **$0.98-$1.11 for ONE piece** — hard evidence the architecture, not the accounting, is the real constraint.
+- **Biggest fix, a correctness bug not just a cost one**: `analysis-webhook`'s `score_cache` upsert wrote a TOTAL failure (0 measures, `error` set) over whatever was already cached, because `unresolvedCount === 0` is trivially true when there are no measures at all. Confirmed live via DB query that this had already destroyed the user's own manually-corrected transcription for take `aac53bcb`'s score. New `shouldCacheScoreParse` (`score-review-gate.ts`) refuses to cache any total failure. This is what makes repeat takes of an already-reviewed photo genuinely fit $0.25 (just Gemini + coaching, no re-read, ever again).
+- Reverted `read_score_notes_claude`'s "always fire 3 parallel reads" (2026-10-09) back to "2 first, 3rd only if they disagree" — that change explicitly traded real dollars for latency; cost is the priority now, same quality.
+- `_call_claude_score_batch` no longer reserves a flat `max_tokens=64000` regardless of batch size — right-sized to the batch's real unit count (2000 floor, 4000/unit, 64000 ceiling), so a small read can actually proceed instead of being refused outright every time.
+- Found `get_measure_positions_gemini` was a real paid Gemini call with zero budget wiring at all — invisible to the admission gate and to any real-cost accounting. Wired through the same reserve/settle pattern `evaluate_with_gemini` already uses.
+- Honest result: $0.25 achieved for the common (repeat-take, cached-score) case; a from-scratch read of a genuinely dense, never-before-seen photo can still exceed it — not papered over.
+- Commits `229a567`, `988d61a`, `035298e`. Nothing deployed (per directive), no spend caps raised. Full regression suite green throughout.
+
 ## 2026-11-29 (2) — Rest-gap detection upgraded to actual recovery
 
 - Owner's follow-up ask after the detection fix below: "fix Claude vision so that part is actually read," not just flagged. Added `resolve_suspected_rest_gap` + `_recover_suspected_rest_gaps` (`modal_worker/worker.py`): one bounded (max 3/analysis), targeted re-verification call per affected row, asking for an explicit answer per enumerated measure number instead of inferring rest-by-omission — the exact mechanism that let the original bug slip past 3 independent reads. Uses the whole row crop rather than a tight per-measure crop (`align_claude_to_measure_crops`'s own docstring already explains why per-measure crop indexing is untrustworthy inside a misjudged multirest region).

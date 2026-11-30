@@ -1,5 +1,14 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-29 (4) — Cache integrity finalized; coaching switched to Haiku (validated, not assumed) — DEPLOYED
+
+- **Cache protection, finalized**: new `isScoreCacheRowProtected` (`score-review-gate.ts`) reads the existing `score_cache` row fresh before any analysis-webhook write and refuses to touch `parsed_notes` once a human has approved (`review_status='approved'`) or corrected (`correction_source` set) it — closes the gap the prior round's `shouldCacheScoreParse` left open (that one only judged the incoming result's shape, not what's already cached). Only `correct-score`/`review-score` may move a protected row forward.
+- **Coaching switched from Sonnet to Haiku 5.5** — the main remaining real cost driver once score-reading is cached. Not assumed: ran a bounded, explicitly-approved real comparison (2 Haiku calls, a few cents) using the exact real production facts two real takes already stored, compared against the real Sonnet output already shipped for those same facts. Haiku came back MORE compliant with the prompt's own rules (no hedging on "confirmed" issues, stayed inside the 40-word limit where Sonnet's real output ran 70-86 words, correct "Sharp"/"Flat" intonation titles where Sonnet's real output put a forbidden cents number in every one) while costing ~40-45x less at Haiku 5.5's real $0.10/$0.50-per-1M rate.
+- Found and fixed a real accounting bug this surfaced: the cost function priced every Claude call at Sonnet's rate regardless of which model ran — would have silently overstated Haiku's real savings. Now model-aware.
+- Net real cost for a cached-score take: Gemini (~$0.044) + coaching (~$0.001-0.003, down from ~$0.08-0.19) ≈ **$0.045-0.047** — inside the preferred $0.05-$0.08 average, not just under the $0.25 ceiling.
+- 32/32 + 65/65 new/updated tests, full regression green. **Deployed**: `modal deploy worker.py` + `supabase functions deploy analysis-webhook`. Verified live (zero cost): all endpoints still 401 without auth; maintenance mode untouched.
+- Commits `34c3b7c`, `5e6c8a1`.
+
 ## 2026-11-29 (3) — P0: cut real per-take cost, not just its reservation
 
 - Triggered by hitting the exact budget-exhausted failure live (see entry below) while re-analyzing: investigated REAL (not worst-case reservation) cost first. A genuine uncapped production run of `read_score_notes_claude` (`modal_worker/probe_result_2243.json`, documented in `AGENT_TASKS.md`) actually cost **$0.98-$1.11 for ONE piece** — hard evidence the architecture, not the accounting, is the real constraint.

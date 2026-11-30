@@ -1,5 +1,13 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-30 (2) — First-time score-upload rejection is now actually recoverable — DEPLOYED
+
+- Traced the real UX for a first-time photo copista rejects (no take exists yet) and found 3 concrete integration gaps: (1) the already-uploaded video got silently re-uploaded and orphaned on any retry — fixed with a `mediaUnchanged` check and a new `invalidateScoreUpload()` helper; (2) the file picker couldn't select `.musicxml/.xml/.mxl` even though the rejection screen recommends it — added them; (3) the correction workflow (`ScoreCorrectionModal`) was only reachable from an existing take's Analysis view, so a first-time rejection had no way to reach it at all — wired it directly into `NewRecordingModal`'s rejection flow.
+- That wiring surfaced a deeper dead end: `correct-score`'s `fetch_current` 404'd whenever nothing was cached yet — exactly what a rejected first-time upload leaves behind. Now returns an empty array instead of an error; the editor seeds one blank measure to build from.
+- Also fixed a real correctness gap this surfaced: a corrected resubmit must still send the original image/PDF `scoreMimeType` even after `scoreFiles` is cleared, or `analyze-performance`'s review-required gate silently skips itself instead of correctly re-checking approval.
+- 4 new tests (36/36 total), build/lint clean, zero `worker.py` changes (cost/ceiling/maintenance mode untouched by construction).
+- **Deployed**: `supabase functions deploy correct-score` (owner-confirmed) + pushed to `origin/main` (`273ede7`) for Vercel. Commit `273ede7`.
+
 ## 2026-11-30 — Verified the deployed copista default end-to-end against real fixtures — READY FOR CONTROLLED TESTING
 
 - Called the already-deployed `staging_score_copista` Modal function directly (the real production artifact, not a re-implementation) against 10 real-fixture cases: the 3 known hard real-world cases from the earlier integration round (Home Alone real photo, cello, trumpet) plus 7 more from the existing MusicNet visual-validation corpus (clean/mild/severe tiers, real ground truth).

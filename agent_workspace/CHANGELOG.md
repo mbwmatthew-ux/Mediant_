@@ -1,5 +1,16 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-29 (5) — First-time score reads switched to copista (free, local) instead of Claude vision ($0.6-1.5+/piece) — DEPLOYED
+
+- Traced the true first-time cost: every visual (photo/PDF) score read, including the owner's own, was still going through `read_score_notes_claude` — the owner-only canary that could have routed to a cheaper engine was never actually deployed. Real uncapped cost: $0.98-$1.11 for ONE piece (measured earlier today).
+- copista-28m (Modal CPU only, zero paid API calls) was already built and already validated against the real Home Alone/cello/trumpet fixtures this directive names — it just wasn't the default. Unset `MEDIANT_SCORE_ENGINE` now means copista, not Claude vision, in both `read_score_notes_for_review`/`preview_score` and `_score_pipeline`/`run_full_analysis`. `MEDIANT_SCORE_ENGINE=claude_vision` is the new explicit escape hatch; `page_omr` is unchanged (still staging-only).
+- Promoted copista's install into the unconditional production image (was staging-only, shared with page-omr); tightened page-omr's own conditional so a copista-only deploy no longer pays its weight. Added `cpu=2.0` to `run_full_analysis`/`preview_score` to match the resource profile copista's cost figures were actually measured under; raised `preview_score`'s timeout (120s→300s) for copista's measured per-page latency.
+- No automatic expensive fallback: a copista hard failure routes to the existing correction workflow (upload a verified file / edit measures directly), never to a silent Claude-vision retry.
+- Net cost for a first-time (never-cached) take: score read ~$0.0003-0.006 (CPU only) + Gemini ~$0.044 + Haiku coaching ~$0.001-0.003 ≈ **$0.045-$0.053** — meets both the $0.25 ceiling and the $0.05-$0.08 preferred average, including on a photo nobody has ever analyzed before.
+- 32/32 + 2/2 new/updated tests, full regression green (same 4 pre-existing fluidsynth failures as baseline, confirmed via `git stash`). **Deployed**: `modal deploy worker.py`, built clean on the first attempt. Verified live, zero cost: still 401 without auth; maintenance mode untouched.
+- Commit `861508b`.
+- Honest gaps: instrument coverage validated on clarinet/trumpet/cello only; copista's own rest-undercount failure mode (right content, shifted measure numbers) has no dedicated detector, relying on the existing human-review/correction workflow instead — building one was out of scope this round.
+
 ## 2026-11-29 (4) — Cache integrity finalized; coaching switched to Haiku (validated, not assumed) — DEPLOYED
 
 - **Cache protection, finalized**: new `isScoreCacheRowProtected` (`score-review-gate.ts`) reads the existing `score_cache` row fresh before any analysis-webhook write and refuses to touch `parsed_notes` once a human has approved (`review_status='approved'`) or corrected (`correction_source` set) it — closes the gap the prior round's `shouldCacheScoreParse` left open (that one only judged the incoming result's shape, not what's already cached). Only `correct-score`/`review-score` may move a protected row forward.

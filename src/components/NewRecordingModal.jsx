@@ -7,6 +7,7 @@ import styles from './NewRecordingModal.module.css'
 import { playDrop, playTick, playAnalyzeStart, playAnalyzeComplete } from '../utils/sounds'
 import { searchInstruments } from '../lib/instruments'
 import ScoreReviewModal from './ScoreReviewModal'
+import ScoreCorrectionModal from './ScoreCorrectionModal'
 
 
 /* Extract sampled video frames for the analysis engine (best-effort, non-fatal). */
@@ -136,6 +137,14 @@ export default function NewRecordingModal({ open, onClose }) {
   // paths that upload already produced so the review modal (and the
   // eventual re-submit) use the SAME uploaded files, never a fresh upload.
   const [scoreReview, setScoreReview] = useState(null) // { scorePath, scorePaths } | null
+  // Set when ScoreReviewModal comes back rejected (either the automatic read
+  // was unrenderable, or the student picked "Doesn't match"). Distinct from
+  // qualityWarning: this offers a real recovery path — fix the SAME
+  // transcription directly, not just "try again with a different photo" —
+  // and must never be conflated with qualityWarning's "Continue anyway"
+  // button, which blindly reuses the (here, now-stale) score paths.
+  const [scoreRejection, setScoreRejection] = useState(null) // { scorePath, scorePaths, scoreMimeType } | null
+  const [showScoreCorrection, setShowScoreCorrection] = useState(false)
 
   const performanceFile = videoFile || audioFile
   // Everything is required now: a performance (video OR audio) AND at least one
@@ -149,6 +158,7 @@ export default function NewRecordingModal({ open, onClose }) {
   useEffect(() => {
     if (!open) {
       setPhase('idle'); setProgress(0); setErrorMsg('')
+      setScoreRejection(null); setShowScoreCorrection(false)
       clearScoreSelection()
     }
   }, [open])
@@ -190,6 +200,17 @@ export default function NewRecordingModal({ open, onClose }) {
     })
     uploadedRef.current = null
   }
+  // Drops only the stale SCORE-specific fields from a cached upload — keeps
+  // filePath/mediaFile so an already-uploaded video/audio isn't silently
+  // re-uploaded (and the first copy orphaned) just because the score page
+  // changed. Used wherever the score selection changes but the performance
+  // media doesn't: picking/removing a score page, and recovering from a
+  // ScoreReviewModal rejection.
+  function invalidateScoreUpload() {
+    if (uploadedRef.current) {
+      uploadedRef.current = { filePath: uploadedRef.current.filePath, mediaFile: uploadedRef.current.mediaFile }
+    }
+  }
   function pickVideo(e) {
     const f = e.target.files?.[0]
     if (f) { playDrop(); setVideoFile(f); setAudioFile(null); uploadedRef.current = null }
@@ -206,7 +227,8 @@ export default function NewRecordingModal({ open, onClose }) {
       setScoreFiles(prev => [...prev, ...files])
       setScorePreviews(prev => [...prev, ...previews])
       setQualityWarning('') // a newly added/replaced page supersedes any prior warning
-      uploadedRef.current = null // the score-page set changed — any cached upload is stale
+      setScoreRejection(null) // ...and so does a prior rejection
+      invalidateScoreUpload() // the score-page set changed — its cached paths are stale (media isn't)
     }
     e.target.value = '' // allow re-picking the same file(s) / adding more after removing one
   }
@@ -218,7 +240,7 @@ export default function NewRecordingModal({ open, onClose }) {
       if (url) { try { URL.revokeObjectURL(url) } catch { /* ignore */ } }
       return prev.filter((_, i) => i !== idx)
     })
-    uploadedRef.current = null
+    invalidateScoreUpload()
   }
   function clearVideo() {
     playTick()
@@ -265,12 +287,26 @@ export default function NewRecordingModal({ open, onClose }) {
       } else {
         const progressTick = setInterval(() => setProgress(p => Math.min(p + 6, 45)), 300)
 
-        // Upload performance media
-        const safeName = media.name.replace(/[^a-zA-Z0-9._-]/g, '-')
-        filePath = `${user.id}/${Date.now()}-${safeName}`
-        const { error: uploadError } = await supabase.storage
-          .from('recordings')
-          .upload(filePath, media, { contentType: media.type || 'video/mp4', upsert: false })
+        // Upload performance media — but skip it entirely when the SAME file
+        // object was already uploaded in a prior attempt this open/close cycle
+        // (e.g. a score was rejected and the student is retrying with just a
+        // different photo). Same "Finding 2" reasoning as the force=true branch
+        // above: the media path is timestamp-keyed with upsert:false, so
+        // re-uploading an unchanged video would orphan the first copy. Reference
+        // equality is deliberate and conservative — picking the identical file
+        // again via the file input still creates a new File object and is
+        // treated as a genuine new upload, never assumed identical by content.
+        const mediaUnchanged = uploadedRef.current?.mediaFile === media && uploadedRef.current?.filePath
+        if (mediaUnchanged) {
+          filePath = uploadedRef.current.filePath
+        } else {
+          const safeName = media.name.replace(/[^a-zA-Z0-9._-]/g, '-')
+          filePath = `${user.id}/${Date.now()}-${safeName}`
+          const { error: uploadError } = await supabase.storage
+            .from('recordings')
+            .upload(filePath, media, { contentType: media.type || 'video/mp4', upsert: false })
+          if (uploadError) throw new Error(`Upload failed: ${uploadError.message || 'please try a different file'}`)
+        }
 
         // Upload sheet music pages (optional, multiple allowed). Only the FIRST page
         // (scorePath, kept singular for backward compat) is actually read by the AI
@@ -311,11 +347,17 @@ export default function NewRecordingModal({ open, onClose }) {
         if (scorePaths.length) scorePath = scorePaths[0]
 
         clearInterval(progressTick)
-        if (uploadError) throw new Error(`Upload failed: ${uploadError.message || 'please try a different file'}`)
 
         // Cache the upload results so a later "Continue anyway" (force=true)
-        // resumes from here instead of re-uploading (Finding 2).
-        uploadedRef.current = { filePath, scorePath, scorePaths }
+        // resumes from here instead of re-uploading (Finding 2), and so a
+        // later retry can tell whether the media file itself is unchanged
+        // (mediaUnchanged, above). scoreMimeType travels alongside the path
+        // because analyze-performance's own review gate (scoreNeedsReview)
+        // keys off it — a retry that reuses this scorePath after a
+        // correction (see the score-rejection recovery flow below) must
+        // still send the ORIGINAL image/PDF mime type, not the empty value
+        // scoreFiles[0] would give once the rejected page has been cleared.
+        uploadedRef.current = { filePath, scorePath, scorePaths, mediaFile: media, scoreMimeType: scoreFiles[0]?.type }
       }
 
       const { data: { session: freshSession } } = await supabase.auth.getSession()
@@ -418,7 +460,12 @@ export default function NewRecordingModal({ open, onClose }) {
             videoMimeType: media.type || (videoFile ? 'video/mp4' : 'audio/mpeg'),
             scorePath:     scorePath || undefined,
             scorePaths:    scorePaths.length ? scorePaths : undefined,
-            scoreMimeType: scoreFiles[0]?.type || undefined,
+            // Falls back to the cached upload's mime type for a force=true
+            // resubmit (score-correction recovery, or "Continue anyway")
+            // where scoreFiles may have already been cleared — analyze-
+            // performance's review gate (scoreNeedsReview) depends on this
+            // correctly reflecting image/PDF, not silently going missing.
+            scoreMimeType: scoreFiles[0]?.type || uploadedRef.current?.scoreMimeType || undefined,
             instrument:    instrument.trim(),
             pieceTitle:    pieceName.trim() || undefined,
             timeSig:       timeSig.trim() || '4/4',
@@ -746,7 +793,7 @@ export default function NewRecordingModal({ open, onClose }) {
               <input
                 ref={scoreInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/heic,application/pdf"
+                accept="image/jpeg,image/png,image/webp,image/heic,application/pdf,.musicxml,.xml,.mxl"
                 multiple
                 hidden
                 onChange={pickScore}
@@ -804,6 +851,41 @@ export default function NewRecordingModal({ open, onClose }) {
                   </div>
                 </div>
               )}
+              {/* Shown after ScoreReviewModal comes back rejected (unrenderable,
+                  or "Doesn't match"). Distinct from qualityWarning above: this
+                  offers a real recovery path on the SAME transcription, not just
+                  "try a different photo" — see "MEDIANT — Make First-Time Score
+                  Uploads Reliable". Deliberately NOT qualityWarning's "Continue
+                  anyway" button, which would blindly resubmit against the
+                  now-stale rejected score. */}
+              {scoreRejection && (
+                <div className={styles.qualityWarning} role="alert">
+                  <span className={styles.qualityWarningIcon}><WarningIcon /></span>
+                  <div>
+                    <p className={styles.qualityWarningText}>
+                      That page didn't match what Mediant recognized. Upload a clearer photo
+                      or a MusicXML/MXL file below and try again, or fix the specific measures
+                      that were wrong directly.
+                    </p>
+                    <div className={styles.qualityWarningActions}>
+                      <button
+                        type="button"
+                        className={styles.qualityWarningProceed}
+                        onClick={() => setShowScoreCorrection(true)}
+                      >
+                        Fix it directly
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.qualityWarningDismiss}
+                        onClick={() => setScoreRejection(null)}
+                      >
+                        Upload a different file
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
               <p className={styles.infoNote}>
                 For the most accurate reading: lay the page flat, fill the frame with just the
                 music, and avoid glare or shadow across the staff lines. A phone scanning app
@@ -833,14 +915,58 @@ export default function NewRecordingModal({ open, onClose }) {
           startMeasure={startMeasure ? parseInt(startMeasure, 10) : 1}
           onApproved={() => { setScoreReview(null); handleSubmit(true) }}
           onRejected={() => {
+            // Keep the scorePath/scorePaths/mimeType around (not just dropped
+            // with the rest of the score selection) — this is exactly what
+            // "Fix it directly" below needs to open the correction workflow
+            // on the SAME transcription, and what a retry needs to send the
+            // right scoreMimeType even after scoreFiles is cleared.
+            setScoreRejection({
+              scorePath: scoreReview.scorePath,
+              scorePaths: scoreReview.scorePaths,
+              scoreMimeType: scoreFiles[0]?.type || uploadedRef.current?.scoreMimeType,
+            })
             setScoreReview(null)
-            clearScoreSelection()
-            setQualityWarning(
-              "That page didn't match what Mediant recognized. Please upload a clearer "
-              + 'photo of the page, or a MusicXML/MXL file, and try again.',
-            )
+            // Clear the rejected score page(s) so the student picks a fresh one,
+            // but — unlike clearScoreSelection() — keep the ALREADY-UPLOADED
+            // video/audio referenced so a retry's mediaUnchanged check (above)
+            // can still skip re-uploading it; only the stale score-specific
+            // paths are dropped, since those no longer apply once a new page
+            // is picked or a correction replaces them.
+            setScoreFiles([])
+            setScorePreviews(prev => {
+              prev.forEach(url => { try { URL.revokeObjectURL(url) } catch { /* ignore */ } })
+              return []
+            })
+            invalidateScoreUpload()
           }}
           onClose={() => setScoreReview(null)}
+        />
+      )}
+      {scoreRejection && showScoreCorrection && (
+        <ScoreCorrectionModal
+          scorePath={scoreRejection.scorePath}
+          scorePaths={scoreRejection.scorePaths}
+          canReanalyze={false}
+          noPriorReport
+          onClose={() => setShowScoreCorrection(false)}
+          onCorrected={() => {
+            // The correction's own confirmApproved() already set this score's
+            // review_status to 'approved' — nothing left to decide, just
+            // submit using it. Reuses the already-uploaded video (mediaFile/
+            // filePath, preserved through the rejection above) and the SAME
+            // scorePath/scorePaths the correction just fixed in place.
+            if (uploadedRef.current) {
+              uploadedRef.current = {
+                ...uploadedRef.current,
+                scorePath: scoreRejection.scorePath,
+                scorePaths: scoreRejection.scorePaths,
+                scoreMimeType: scoreRejection.scoreMimeType,
+              }
+            }
+            setShowScoreCorrection(false)
+            setScoreRejection(null)
+            handleSubmit(true)
+          }}
         />
       )}
     </div>

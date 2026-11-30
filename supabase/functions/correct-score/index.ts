@@ -3,7 +3,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { corsHeaders, requireAuth } from '../_shared/cors.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
 import { shouldPauseForMaintenance } from '../_shared/maintenance-gate.ts'
-import { isMusicXmlReplacementPath, ownsScorePath } from '../_shared/score-review-gate.ts'
+import { isMusicXmlReplacementPath, measuresFromScoreCacheRow, ownsScorePath } from '../_shared/score-review-gate.ts'
 
 // Score-correction workflow (see "MEDIANT — Make Sheet-Music Corrections
 // Possible"). Mediant's score-review checkpoint (preview-score/review-score)
@@ -102,16 +102,22 @@ serve(async (req: Request) => {
     // direct-edit UI can seed itself from real values — never a fresh
     // OMR/vision re-read (preview-score's job, and potentially paid);
     // this is a plain score_cache select, no Modal call at all.
+    //
+    // No row, or a row with zero measures (a total recognition failure —
+    // e.g. the engine rejected the page outright, which score_cache never
+    // caches in the first place — see shouldCacheScoreParse), is NOT an
+    // error here: it means "nothing to seed from," not "something broke."
+    // Returns an empty measures array either way, so the direct-edit UI
+    // can still start from a blank slate rather than dead-ending — this
+    // is the only repair path a student has when the automatic read
+    // produced literally nothing to review in the first place (see
+    // "MEDIANT — Make First-Time Score Uploads Reliable").
     if (mode === 'fetch_current') {
       const { data: row } = await admin.from('score_cache')
         .select('parsed_notes').eq('score_path', scoreCacheKey).maybeSingle()
-      const parsedMeasures = (row?.parsed_notes as { measures?: unknown[] } | null)?.measures
-      if (!Array.isArray(parsedMeasures) || !parsedMeasures.length) {
-        return new Response(JSON.stringify({
-          error: 'No existing transcription to edit yet — preview this score first.',
-        }), { status: 404, headers: jsonHeaders })
-      }
-      return new Response(JSON.stringify({ measures: parsedMeasures }), { headers: jsonHeaders })
+      return new Response(JSON.stringify({
+        measures: measuresFromScoreCacheRow(row ?? null),
+      }), { headers: jsonHeaders })
     }
 
     let correctedScore: Record<string, unknown>

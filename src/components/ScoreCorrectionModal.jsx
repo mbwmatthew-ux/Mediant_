@@ -43,6 +43,11 @@ async function callCorrectScore(body) {
 
 export default function ScoreCorrectionModal({
   scorePath, scorePaths, canReanalyze, onCorrected, onReanalyze, onClose,
+  // True when this is opened before any take/report exists yet (a
+  // first-time upload the automatic read rejected) -- the 'done' screen's
+  // default copy ("this doesn't change the report you're already looking
+  // at") assumes an existing report, which is wrong in that context.
+  noPriorReport = false,
 }) {
   // choose -> upload | edit -> preview ; any screen can fall back to error
   const [screen, setScreen] = useState('choose')
@@ -78,7 +83,12 @@ export default function ScoreCorrectionModal({
     setErrorMsg('')
     try {
       const result = await callCorrectScore({ scorePath, scorePaths, mode: 'fetch_current' })
-      setMeasures(result.measures.map(m => ({
+      // An empty result means nothing was ever successfully recognized for
+      // this score (e.g. the automatic read rejected it outright) -- not
+      // an error. Seed one blank measure so there's still something to
+      // build from, rather than dead-ending with nothing to edit.
+      const seedMeasures = result.measures?.length ? result.measures : [{ number: 1, notes: [] }]
+      setMeasures(seedMeasures.map(m => ({
         number: m.number,
         notes: (m.notes || []).map(n => ({
           pitch: n.is_rest ? '' : (n.pitch || ''),
@@ -335,10 +345,14 @@ export default function ScoreCorrectionModal({
           <div className={styles.message}>
             <p className={styles.doneTitle}>Correction saved and approved.</p>
             <p>
-              Mediant will use this corrected transcription starting with your next
-              analysis of this piece. <strong>This doesn't change the report you're
-              already looking at</strong> — it was graded against the score as it
-              stood at the time.
+              {noPriorReport
+                ? "Mediant will use this transcription for your analysis — you can continue now."
+                : (<>
+                    Mediant will use this corrected transcription starting with your next
+                    analysis of this piece. <strong>This doesn't change the report you're
+                    already looking at</strong> — it was graded against the score as it
+                    stood at the time.
+                  </>)}
             </p>
             {canReanalyze ? (
               <div className={styles.actions}>
@@ -348,7 +362,9 @@ export default function ScoreCorrectionModal({
                 </button>
               </div>
             ) : (
-              <button className={styles.primaryBtn} onClick={onCorrected}>Done</button>
+              <button className={styles.primaryBtn} onClick={onCorrected}>
+                {noPriorReport ? 'Continue' : 'Done'}
+              </button>
             )}
           </div>
         )}

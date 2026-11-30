@@ -150,3 +150,20 @@ export function isScoreCacheRowProtected(
 export function scoreNeedsReview(scoreMimeType: string | null | undefined): boolean {
   return Boolean(scoreMimeType && /pdf|image/i.test(scoreMimeType))
 }
+
+// "MEDIANT — Make First-Time Score Uploads Reliable" (2026-11-30):
+// correct-score's 'fetch_current' mode used to 404 when score_cache had
+// no row, or a row with zero measures, for this score_path -- exactly
+// the shape a rejected first-time upload leaves behind (shouldCacheScoreParse
+// never caches a total failure in the first place). That made "Edit the
+// notes directly" a dead end for a student whose very first upload was
+// rejected: there was nothing to seed the editor from, and no path
+// forward except re-uploading a different photo. An empty array is not
+// an error -- it just means "nothing recognized yet to start from,"
+// which the direct-edit UI can still build on from a blank measure.
+export function measuresFromScoreCacheRow(
+  row: { parsed_notes?: unknown } | null,
+): unknown[] {
+  const parsedMeasures = (row?.parsed_notes as { measures?: unknown[] } | null)?.measures
+  return Array.isArray(parsedMeasures) ? parsedMeasures : []
+}

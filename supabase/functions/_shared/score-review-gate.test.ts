@@ -5,8 +5,8 @@
 import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
   computeTranscriptionFingerprint, currentReviewEngineVersion, isMusicXmlReplacementPath,
-  isScoreApprovedForGrading, isScoreCacheRowProtected, ownsScorePath, scoreNeedsReview,
-  shouldCacheScoreParse,
+  isScoreApprovedForGrading, isScoreCacheRowProtected, measuresFromScoreCacheRow,
+  ownsScorePath, scoreNeedsReview, shouldCacheScoreParse,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -203,4 +203,26 @@ Deno.test('[CacheProtection] a rejected, uncorrected row is NOT protected', () =
 
 Deno.test('[CacheProtection] no existing row at all is NOT protected (first-ever write for this score_path)', () => {
   assertEquals(isScoreCacheRowProtected(null), false)
+})
+
+// "MEDIANT — Make First-Time Score Uploads Reliable" (2026-11-30):
+// correct-score's 'fetch_current' mode must return an empty array, never
+// an error, when there's nothing cached yet -- the direct-edit correction
+// workflow is the one recovery path a student has when a first-time
+// upload was rejected outright (no score_cache row at all, by design --
+// shouldCacheScoreParse never caches a total failure).
+Deno.test('[FetchCurrent] no row at all yields an empty measures array, not an error', () => {
+  assertEquals(measuresFromScoreCacheRow(null), [])
+})
+
+Deno.test('[FetchCurrent] a row with zero measures yields an empty array', () => {
+  assertEquals(measuresFromScoreCacheRow({ parsed_notes: { measures: [] } }), [])
+})
+
+Deno.test('[FetchCurrent] a row whose parsed_notes has no measures key at all yields an empty array', () => {
+  assertEquals(measuresFromScoreCacheRow({ parsed_notes: { error: 'total failure' } }), [])
+})
+
+Deno.test('[FetchCurrent] a row with real measures returns them unchanged', () => {
+  assertEquals(measuresFromScoreCacheRow({ parsed_notes: SCORE_A }), SCORE_A.measures)
 })

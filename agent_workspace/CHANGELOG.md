@@ -1,5 +1,13 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-30 — Verified the deployed copista default end-to-end against real fixtures — READY FOR CONTROLLED TESTING
+
+- Called the already-deployed `staging_score_copista` Modal function directly (the real production artifact, not a re-implementation) against 10 real-fixture cases: the 3 known hard real-world cases from the earlier integration round (Home Alone real photo, cello, trumpet) plus 7 more from the existing MusicNet visual-validation corpus (clean/mild/severe tiers, real ground truth).
+- Result: 6 successful, 4 safely rejected, 0 crashes, 0 fabrications. 2220-clean scored 48/48 measures exact, 98.2% note-level pitch accuracy against real ground truth. Engine-selection fallback confirmed structurally unreachable to Claude vision (mutually-exclusive `elif` dispatch), not just by convention.
+- **New honest finding:** realistic (mild-degraded) photos reject noticeably more often than clean ones — only 1 of 6 "realistic" cases succeeded outright, the rest safely caught by the existing overflow guard or a total-parse failure (never silently graded). Clean-tier was 3/3. A meaningful fraction of real first uploads will likely need the correction workflow, not an instant auto-accept.
+- Real Modal cost confirmed via `modal billing report`: ~1.4¢ total for all 10 verification pages, consistent with the $0.0003-$0.0017/page estimate. First-time take cost remains ≈$0.045-$0.053 total.
+- Zero code defects found; no changes needed. `MEDIANT_MAX_ANALYSIS_SPEND_USD` ($0.25) and `MEDIANT_MAINTENANCE_MODE` both confirmed untouched.
+
 ## 2026-11-29 (5) — First-time score reads switched to copista (free, local) instead of Claude vision ($0.6-1.5+/piece) — DEPLOYED
 
 - Traced the true first-time cost: every visual (photo/PDF) score read, including the owner's own, was still going through `read_score_notes_claude` — the owner-only canary that could have routed to a cheaper engine was never actually deployed. Real uncapped cost: $0.98-$1.11 for ONE piece (measured earlier today).

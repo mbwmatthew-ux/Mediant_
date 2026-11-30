@@ -169,8 +169,11 @@ finally:
     w.parse_score_document = _orig_parse_doc
 
 try:
-    # [1] Accurate recognition via Claude vision (no MEDIANT_SCORE_ENGINE set):
-    # pending -- a human decision is required, same as any other visual read.
+    # [1] Accurate recognition via Claude vision: pending -- a human decision
+    # is required, same as any other visual read. read_score_notes_for_review
+    # itself is fully mocked here (engine selection is exercised separately,
+    # below, against the real function), so this scenario's label describes
+    # the mocked "source" it returns, not which engine the env var selects.
     sys.modules["httpx"].Client = _FakeGetClient
     w.sniff_score_kind = lambda *a, **kw: "visual"
     os.environ.pop("MEDIANT_SCORE_ENGINE", None)
@@ -205,6 +208,52 @@ try:
     check("...and the page-omr adapter was actually invoked (not skipped)",
           "1 new call", PAGE_OMR_CALLS["count"] == before + 1,
           f"before={before} after={PAGE_OMR_CALLS['count']}")
+
+    # Default (unset) engine selection -- "MEDIANT -- P0: Make First-Time
+    # Sheet-Music Analysis Affordable" (2026-11-29): unset MEDIANT_SCORE_ENGINE
+    # now means copista, not Claude vision. Faking score_pages_with_copista
+    # directly (not copista_adapter.run_copista_page) since the real
+    # copisteria CLI isn't installed in this test venv, same reasoning as
+    # the page_omr fake above but one level deeper (score_pages_with_copista
+    # itself lives in worker.py, not copista_adapter.py).
+    os.environ.pop("MEDIANT_SCORE_ENGINE", None)
+    COPISTA_CALLS = {"count": 0}
+    _orig_score_pages_with_copista = w.score_pages_with_copista
+
+    def _fake_score_pages_with_copista(pages, start_measure, instrument=""):
+        COPISTA_CALLS["count"] += 1
+        return {"source": "copista", "time_signature": None, "measures": [
+            {"number": start_measure, "notes": [{"pitch": "E4", "is_rest": False, "beat": 1.0, "duration_beats": 1.0}]},
+        ]}
+
+    w.score_pages_with_copista = _fake_score_pages_with_copista
+    try:
+        result = w.read_score_notes_for_review([(b"fake-bytes", "image/jpeg")], 1, "cello", "fake-key")
+        check("default engine selection: unset MEDIANT_SCORE_ENGINE now routes to copista, not Claude",
+              "copista", result.get("source") == "copista", str(result.get("source")))
+        check("...and the copista adapter was actually invoked (not skipped)",
+              "1 new call", COPISTA_CALLS["count"] == 1, f"count={COPISTA_CALLS['count']}")
+    finally:
+        w.score_pages_with_copista = _orig_score_pages_with_copista
+
+    # Explicit escape hatch back to Claude vision.
+    os.environ["MEDIANT_SCORE_ENGINE"] = "claude_vision"
+    captured_claude_call = {"count": 0}
+
+    def _fake_read_score_notes_claude(*a, **kw):
+        captured_claude_call["count"] += 1
+        return {**REAL_SCORE, "source": "claude_vision"}
+
+    _orig_read_score_notes_claude = w.read_score_notes_claude
+    w.read_score_notes_claude = _fake_read_score_notes_claude
+    try:
+        result = w.read_score_notes_for_review([(b"fake-bytes", "image/jpeg")], 1, "cello", "fake-key")
+        check("explicit escape hatch: MEDIANT_SCORE_ENGINE=claude_vision routes to Claude, not copista",
+              "claude_vision", result.get("source") == "claude_vision", str(result.get("source")))
+        check("...and read_score_notes_claude was actually invoked (not skipped)",
+              "1 new call", captured_claude_call["count"] == 1, f"count={captured_claude_call['count']}")
+    finally:
+        w.read_score_notes_claude = _orig_read_score_notes_claude
 finally:
     os.environ.pop("MEDIANT_SCORE_ENGINE", None)
     w.read_score_notes_for_review = _orig_read_review

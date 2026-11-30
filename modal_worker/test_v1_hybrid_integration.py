@@ -135,6 +135,16 @@ if scenario.get("break_score_practice"):
     _spa.analyze_score_for_practice = _raise
 
 w.read_score_notes_claude = _fake_score
+# Force the Claude-vision path explicitly: as of "MEDIANT -- P0: Make
+# First-Time Sheet-Music Analysis Affordable" (2026-11-29), an unset
+# MEDIANT_SCORE_ENGINE now defaults to copista (which would try to shell
+# out to a real copista CLI that doesn't exist in this bare test
+# interpreter, bypassing the read_score_notes_claude mock above entirely)
+# rather than Claude vision -- this test's mock is specifically for the
+# Claude-vision path, so it must opt into that path explicitly rather
+# than relying on an implicit default that no longer points there.
+import os as _os
+_os.environ["MEDIANT_SCORE_ENGINE"] = "claude_vision"
 
 CANNED_FLAGS = [{
     "id": "f1", "type": "intonation", "measure": 3,

@@ -1,8 +1,16 @@
 """
-copista-28m / copisteria adapter — an EXPERIMENTAL alternate score-reading
-engine, gated the same way page-omr is: selected only when
-MEDIANT_SCORE_ENGINE=copista is set on the Modal deployment. Unset or any
-other value keeps the existing default path unchanged.
+copista-28m / copisteria adapter — the DEFAULT score-reading engine for
+visual (photo/PDF) scores as of "MEDIANT -- P0: Make First-Time
+Sheet-Music Analysis Affordable" (2026-11-29). An unset MEDIANT_SCORE_ENGINE
+now selects this engine; MEDIANT_SCORE_ENGINE=page_omr still selects the
+staging-only page-omr adapter instead, and MEDIANT_SCORE_ENGINE=
+claude_vision (or any other unrecognized value) is the explicit escape
+hatch back to the original Claude-vision path. Promoted from its original
+gated-OFF, staging-only status (see the "Net result" paragraph below, kept
+for history) once the real cost gap it closes -- a from-scratch
+Claude-vision read of a dense, never-before-seen photo measured at
+$0.6-1.5+ for one piece, against a $0.25/take ceiling -- outweighed its
+known, bounded, review-caught failure modes.
 
 Scope of this module: run the external `copisteria` CLI (KobiMusic,
 Apache-2.0: https://github.com/kobimusic/copisteria, checkpoint
@@ -30,8 +38,12 @@ ground-truth-backed regression fixtures (synthetic cello, real trumpet
 photo) — see the "MEDIANT -- Test a Better Sheet-Music Reader" round's
 report. Net result: copista recovers real content where page-omr
 collapses entirely and fixes a known rhythm-segmentation defect, but is
-NOT a universal fix -- this is why it ships gated OFF by default, behind
-the same human score-review checkpoint every engine already goes through.
+NOT a universal fix -- it is still not accuracy-perfect (see the
+Home Alone measure-undercount finding below), which is why its known
+failure modes are either caught structurally (a merged measure fails
+that page outright, see _measure_overflows_time_signature) or left to
+the same mandatory human score-review checkpoint every engine already
+goes through, rather than graded on trust.
 
 Confirmed root causes (independently re-verified against the real printed
 scores, not just cross-model agreement, in the "MEDIANT -- Finish Copista

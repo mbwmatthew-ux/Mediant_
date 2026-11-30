@@ -30,17 +30,28 @@ import threading
 
 app = modal.App("mediant-worker")
 
-# Staging-only, build-time-only toggle: baked into the image ONLY when
-# MEDIANT_BUILD_SCORE_ENGINE is set in the LOCAL shell that runs `modal
-# deploy` (never set by deploy.sh/production deploys). This is distinct
-# from the runtime MEDIANT_SCORE_ENGINE check inside _score_pipeline —
-# that one reads the deployed container's own environment, which this
-# line is what actually populates for a staging deploy. Deliberately NOT
-# read via Modal Secrets: every existing @app.function in this file
-# takes zero `secrets=[...]`, and a secret lookup that doesn't exist in
-# an environment is unnecessary risk to add to a decorator production
-# also uses. Baking a plain env var into the image, built only for the
-# staging deploy invocation, touches nothing production depends on.
+# Staging-only, build-time-only toggle for page-omr specifically: baked
+# into the image ONLY when MEDIANT_BUILD_SCORE_ENGINE=page_omr is set in
+# the LOCAL shell that runs `modal deploy` (never set by deploy.sh/
+# production deploys). This is distinct from the runtime
+# MEDIANT_SCORE_ENGINE check inside _score_pipeline/read_score_notes_for_
+# review — that one reads the deployed container's own environment,
+# which this line is what actually populates for a staging deploy.
+# Deliberately NOT read via Modal Secrets: every existing @app.function
+# in this file takes zero `secrets=[...]`, and a secret lookup that
+# doesn't exist in an environment is unnecessary risk to add to a
+# decorator production also uses. Baking a plain env var into the image,
+# built only for the staging deploy invocation, touches nothing
+# production depends on.
+#
+# copista is NOT gated by this flag — see "MEDIANT — P0: Make First-Time
+# Sheet-Music Analysis Affordable" (2026-11-29): copista is now the
+# PRODUCTION DEFAULT score-reading engine for visual (photo/PDF) scores
+# (unset MEDIANT_SCORE_ENGINE at runtime now means copista, not Claude
+# vision — see _score_pipeline/read_score_notes_for_review's own fallback),
+# so its install moved into the unconditional image build below, same as
+# every other always-needed dependency. page-omr remains staging-only/
+# experimental (never the default) and stays gated behind this flag.
 _STAGING_BUILD_SCORE_ENGINE = os.environ.get("MEDIANT_BUILD_SCORE_ENGINE", "").strip().lower()
 
 image = (
@@ -53,6 +64,18 @@ image = (
         "libxtst6",
         "fluidsynth",
         "fluid-soundfont-gm",
+        # git/poppler-utils: needed by copista-28m/copisteria (see the
+        # unconditional copista install block below, after the main
+        # .pip_install chain) — "git clone" for the model repo,
+        # poppler-utils per copisteria's own documented system dependency
+        # (not currently exercised by this adapter's per-page-image
+        # invocation, same as before). Promoted here from the old
+        # staging-only conditional now that copista is the production
+        # default score-reading engine for visual scores, not an opt-in
+        # experiment — every build needs these now, not just a
+        # specially-flagged staging one.
+        "git",
+        "poppler-utils",
     )
     .run_commands(
         # Audiveris converts visual scores (PDF/images) into MusicXML/MXL.
@@ -121,55 +144,96 @@ image = (
         # data existed, for however long this had been deployed.
         "anthropic>=0.30.0,<1.0.0",
     )
+    .run_commands(
+        # copista-28m / copisteria (modal_worker/copista_adapter.py) — the
+        # DEFAULT score-reading engine for visual (photo/PDF) scores as of
+        # "MEDIANT — P0: Make First-Time Sheet-Music Analysis Affordable"
+        # (2026-11-29): unset MEDIANT_SCORE_ENGINE at runtime now means
+        # copista, not Claude vision (see _score_pipeline/
+        # read_score_notes_for_review's own fallback) — it costs Modal CPU
+        # time only (no paid API call), already measured at an order of
+        # magnitude below the $0.25 ceiling on real fixtures (Home Alone,
+        # cello, trumpet — see this round's validation report), where a
+        # from-scratch Claude-vision read of a dense page had been costing
+        # $0.6-1.5+. Promoted from the old staging-only conditional
+        # (previously gated behind MEDIANT_BUILD_SCORE_ENGINE) into the
+        # unconditional image build: every deploy needs this venv to
+        # exist now, not just an explicitly-flagged staging one.
+        #
+        # copisteria requires Python 3.12 — this image's base is 3.11 —
+        # and declares its own unpinned numpy/torch/torchvision/
+        # opencv-python, so it goes in its own venv exactly like Basic
+        # Pitch's /opt/mediant-bp below (a separate interpreter, not a
+        # shared install), for the same already-proven reason: this image
+        # has three separate documented incidents of a shared-environment
+        # install silently breaking an unrelated package (anthropic SDK,
+        # torchvision ABI, transformers Dinov2 — see page-omr's own
+        # staging-only block below for the full history). `uv` (not a
+        # plain `python3 -m venv`, which would only ever give back THIS
+        # image's own 3.11) is what provisions the actual 3.12
+        # interpreter — Debian bookworm's default apt repos carry no
+        # python3.12 package to install one from, and uv downloads a
+        # standalone build itself.
+        "pip install uv",
+        "uv venv --python 3.12 /opt/mediant-copista",
+        "uv pip install --python /opt/mediant-copista/bin/python3.12 "
+        "torch torchvision --index-url https://download.pytorch.org/whl/cpu",
+        "uv pip install --python /opt/mediant-copista/bin/python3.12 "
+        "numpy pillow scipy opencv-python-headless",
+        "git clone https://github.com/kobimusic/copisteria /opt/copisteria",
+        "uv pip install --python /opt/mediant-copista/bin/python3.12 -e /opt/copisteria",
+        # huggingface_hub runs under the MAIN image's python3 (3.11) below,
+        # not the isolated copista venv — it was previously installed only
+        # transitively as a page-omr dependency, which no longer holds now
+        # that copista's weight download doesn't depend on page-omr being
+        # built in the same image. Installed explicitly here instead of
+        # relying on any other block to have pulled it in first.
+        "pip install huggingface_hub",
+        # Weights only (*.pt) — matches copisteria's own documented
+        # `hf download ... --include "*.pt" --local-dir models`. models/
+        # sits inside the cloned repo because copisteria's own pipeline
+        # looks for it relative to the repository root (its README), not
+        # relative to whatever directory a caller happens to run from.
+        "python3 -c \"from huggingface_hub import snapshot_download; "
+        "snapshot_download('kobimusic/copista-28m', local_dir='/opt/copisteria/models', "
+        "allow_patterns=['*.pt'])\"",
+    )
 )
-if _STAGING_BUILD_SCORE_ENGINE:
-    # Only ever true for a staging deploy invocation (see
-    # _STAGING_BUILD_SCORE_ENGINE's definition above) — a production
-    # `modal deploy` never sets MEDIANT_BUILD_SCORE_ENGINE, so none of this
-    # block's build steps run for production's image at all. MUST come
-    # before .add_local_python_source below — found live on the second
-    # staging deploy attempt: Modal refuses any further build step
+if _STAGING_BUILD_SCORE_ENGINE == "page_omr":
+    # Only ever true for a staging deploy invocation that explicitly sets
+    # MEDIANT_BUILD_SCORE_ENGINE=page_omr (see _STAGING_BUILD_SCORE_ENGINE's
+    # definition above) — a production `modal deploy` never sets this, so
+    # none of this block's build steps run for production's image at all.
+    # MUST come before .add_local_python_source below — found live on the
+    # second staging deploy attempt: Modal refuses any further build step
     # (.env included) after a local-file add unless that add uses
     # copy=True, since local-file adds are normally applied at container
     # startup, not image-build time.
     #
-    # Everything in this block — `git`, the page-omr install, the
-    # torchvision force-reinstall, the transformers pin, the checkpoint
-    # bake — used to run UNCONDITIONALLY for every image build, including
-    # production's, even though the runtime engine selection below was
-    # already gated. Found during this round's production-readiness audit
-    # (2026-10-31): the next ordinary `modal deploy` to production — for
-    # any unrelated hotfix, with MEDIANT_BUILD_SCORE_ENGINE never set —
-    # would have silently grown production's image by page-omr's full
-    # dependency set and the 737MB checkpoint, for a code path that image
-    # would never execute. Moved the whole block in here so a default
-    # production build is byte-for-byte unaffected by any of this.
+    # page-omr itself (the install, the torchvision force-reinstall, the
+    # transformers pin, the checkpoint bake) used to run UNCONDITIONALLY
+    # for every image build, including production's, even though the
+    # runtime engine selection below was already gated. Found during an
+    # earlier production-readiness audit (2026-10-31): the next ordinary
+    # `modal deploy` to production — for any unrelated hotfix, with
+    # MEDIANT_BUILD_SCORE_ENGINE never set — would have silently grown
+    # production's image by page-omr's full dependency set and the 737MB
+    # checkpoint, for a code path that image would never execute. Stays
+    # gated here, tightened from "any truthy value" to exactly "page_omr"
+    # now that copista (see the unconditional block above) is no longer
+    # sharing this conditional — a production deploy that only wants
+    # copista's cost benefit should never also pay page-omr's build/
+    # runtime weight for a path it will never select.
     image = (
         image
-        .apt_install(
-            # Needed for `pip install git+https://...` below (page-omr) and
-            # `git clone` (copista-28m/copisteria). Found live on the first
-            # staging deploy attempt: debian_slim has no git by default,
-            # confirmed by the exact build failure ("Cannot find command
-            # 'git'"), not guessed.
-            "git",
-            # poppler-utils: copisteria's own PDF input path (--pdf) shells
-            # out to pdftoppm/pdfimages. Not used by this adapter's current
-            # per-page-image invocation (copista_adapter.py converts PDF
-            # pages via pymupdf instead, matching page_omr_adapter's own
-            # _bytes_to_image), but declared here per copisteria's own
-            # documented system dependency rather than silently relying on
-            # an undeclared transitive need.
-            "poppler-utils",
-        )
         .run_commands(
             # page-omr (modal_worker/page_omr_adapter.py) — staging-only
             # alternate score-reading engine, selected via
-            # MEDIANT_SCORE_ENGINE=page_omr; the default path (unset)
-            # never imports this. Installed AFTER the audio/utility
-            # .pip_install block above, not alongside the early torch
-            # install — found live on the first real staging deploy:
-            # installing page-omr before that block let its own
+            # MEDIANT_SCORE_ENGINE=page_omr; the production default
+            # (unset) never imports this. Installed AFTER the audio/
+            # utility .pip_install block above, not alongside the early
+            # torch install — found live on the first real staging
+            # deploy: installing page-omr before that block let its own
             # numpy/torch-adjacent pins get silently overwritten by the
             # LATER block's own numpy constraint (a reinstall, not a
             # no-op, confirmed in that deploy's build log), which broke
@@ -238,47 +302,11 @@ if _STAGING_BUILD_SCORE_ENGINE:
             # agent_workspace/PAGE_OMR_STAGING_DEPLOYMENT_PLAN.md Section
             # 3) rather than downloading it on first request: removes
             # per-cold-start network time entirely, and avoids every
-            # container independently hitting the HF Hub.
-            # huggingface_hub is already installed above as a page-omr
-            # dependency.
+            # container independently hitting the HF Hub. huggingface_hub
+            # is already installed above (as a copista dependency now,
+            # previously as a page-omr one).
             "python3 -c \"from huggingface_hub import snapshot_download; "
             "snapshot_download('tobiashornbogen/page-omr-a1-kern')\"",
-            # copista-28m / copisteria (modal_worker/copista_adapter.py) —
-            # a SECOND experimental, staging-only alternate score-reading
-            # engine, selected via MEDIANT_SCORE_ENGINE=copista (same flag
-            # as page-omr above, different value). copisteria requires
-            # Python 3.12 — this image's base is 3.11 — and declares its
-            # own unpinned numpy/torch/torchvision/opencv-python, so it
-            # goes in its own venv exactly like Basic Pitch's
-            # /opt/mediant-bp below (a separate interpreter, not a shared
-            # install), for the same already-proven reason: this image has
-            # three separate documented incidents of a shared-environment
-            # install silently breaking an unrelated package (anthropic
-            # SDK, torchvision ABI, transformers Dinov2 — see this block's
-            # own comments above). `uv` (not a plain `python3 -m venv`,
-            # which would only ever give back THIS image's own 3.11) is
-            # what provisions the actual 3.12 interpreter — Debian
-            # bookworm's default apt repos carry no python3.12 package to
-            # install one from, and uv downloads a standalone build itself.
-            "pip install uv",
-            "uv venv --python 3.12 /opt/mediant-copista",
-            "uv pip install --python /opt/mediant-copista/bin/python3.12 "
-            "torch torchvision --index-url https://download.pytorch.org/whl/cpu",
-            "uv pip install --python /opt/mediant-copista/bin/python3.12 "
-            "numpy pillow scipy opencv-python-headless",
-            "git clone https://github.com/kobimusic/copisteria /opt/copisteria",
-            "uv pip install --python /opt/mediant-copista/bin/python3.12 -e /opt/copisteria",
-            # Weights only (*.pt) — matches copisteria's own documented
-            # `hf download ... --include "*.pt" --local-dir models`,
-            # reusing huggingface_hub (already installed above, as a
-            # page-omr dependency) rather than the `hf` CLI. models/ sits
-            # inside the cloned repo because copisteria's own pipeline
-            # looks for it relative to the repository root (its README),
-            # not relative to whatever directory a caller happens to run
-            # from.
-            "python3 -c \"from huggingface_hub import snapshot_download; "
-            "snapshot_download('kobimusic/copista-28m', local_dir='/opt/copisteria/models', "
-            "allow_patterns=['*.pt'])\"",
         )
         .env({"MEDIANT_SCORE_ENGINE": _STAGING_BUILD_SCORE_ENGINE})
     )
@@ -2230,8 +2258,10 @@ def _measure_overflows_time_signature(measure: dict) -> bool:
 
 def score_pages_with_copista(pages: list[tuple[bytes, str]], start_measure: int, instrument: str = "") -> dict:
     """
-    EXPERIMENTAL alternate score-reading engine (see copista_adapter.py's
-    docstring for what it is and the comparison it's built on). Mirrors
+    The DEFAULT score-reading engine for visual (photo/PDF) scores as of
+    "MEDIANT — P0: Make First-Time Sheet-Music Analysis Affordable"
+    (2026-11-29) — see copista_adapter.py's docstring for what it is and
+    the comparison it's built on. Mirrors
     page_omr_adapter.score_pages_with_page_omr's contract and return shape
     exactly — same "measures"/"source"/"error"/"partial_error"/
     "failed_pages" fields — so every downstream consumer (score-review,
@@ -7665,14 +7695,16 @@ def read_score_notes_for_review(
     Reads already-downloaded score page(s) for the score-review checkpoint
     (see "MEDIANT — Implement Score Verification Before Grading"), using
     the SAME engine selection run_full_analysis's own _score_pipeline uses
-    (MEDIANT_SCORE_ENGINE=page_omr/copista when set, Claude vision
-    otherwise) — unlike read_score_notes_for_reference_audio (Claude-only),
-    this one must match whatever grading will actually use, or the student
-    would be reviewing a different transcription than the one they're
-    approving for grading. Pages are passed in already downloaded/
-    orientation-normalized (the caller already does this for the
-    download-once contract this shares with run_full_analysis) rather than
-    re-downloaded here.
+    (MEDIANT_SCORE_ENGINE=page_omr/claude_vision when explicitly set,
+    copista otherwise — see the DEFAULT engine change in "MEDIANT — P0:
+    Make First-Time Sheet-Music Analysis Affordable", 2026-11-29) — unlike
+    read_score_notes_for_reference_audio (Claude-only), this one must
+    match whatever grading will actually use, or the student would be
+    reviewing a different transcription than the one they're approving
+    for grading. Pages are passed in already downloaded/orientation-
+    normalized (the caller already does this for the download-once
+    contract this shares with run_full_analysis) rather than re-downloaded
+    here.
 
     Returns the same shape every other score reader returns: a dict with
     "measures" (possibly empty) and optionally "error". Never raises.
@@ -7685,7 +7717,17 @@ def read_score_notes_for_review(
         return parse_score_document(pages[0][0], start_measure, instrument)
     if kind == "visual":
         import os
-        score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower()
+        # Default (unset) is "copista" — the cheap, local-CPU-only engine,
+        # not Claude vision. A from-scratch Claude-vision read of a dense,
+        # never-before-seen photo was measured (real production probe) at
+        # $0.6-1.5+ for ONE piece, which cannot fit the $0.25/take ceiling
+        # even once (let alone the $0.05-$0.08 preferred average) — see
+        # this round's validation report. The explicit escape hatch to
+        # force the old behavior back is MEDIANT_SCORE_ENGINE=claude_vision
+        # (e.g. for a manual A/B check or an emergency rollback); any other
+        # unrecognized value also falls through to Claude vision below,
+        # same fail-safe posture as before this change.
+        score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "copista").strip().lower()
         if score_engine == "page_omr":
             from page_omr_adapter import score_pages_with_page_omr
             return score_pages_with_page_omr(pages, start_measure)
@@ -11922,6 +11964,16 @@ def _run_analysis_v2(payload: dict) -> None:
     # path's timeout closes that gap.
     timeout=890,
     memory=4096,
+    # cpu=2.0: matches the resource profile copista (now the default
+    # visual-score engine) was actually benchmarked under on real Modal
+    # infrastructure (staging_score_copista/staging_score_page_omr, both
+    # cpu=2.0/memory=4096 — see agent_workspace/PAGE_OMR_STAGING_DEPLOYED.md's
+    # real $/page figure, which this round's cost report for copista reuses
+    # the same rate basis from). Without an explicit cpu= here, this
+    # function previously ran under Modal's default allocation, which the
+    # benchmark was never measured against — this keeps the real cost
+    # claim grounded in a profile that was actually measured, not assumed.
+    cpu=2.0,
 )
 def run_full_analysis(payload: dict) -> None:
     """
@@ -12091,16 +12143,27 @@ def run_full_analysis(payload: dict) -> None:
             if not score_url:
                 return s, ps_notes, _pages_covered(s)
 
-            # Score-reading engine: defaults to the existing Claude+Audiveris path.
-            # MEDIANT_SCORE_ENGINE=page_omr is a staging-only Modal deployment
-            # setting (not a request/payload field — the frontend API contract is
-            # unchanged) that switches to the page-omr+deskew adapter instead. See
-            # "MEDIANT — Integrate page-omr + Deskew Into Staging" (2026-10-31) and
-            # agent_workspace/PAGE_OMR_DESKEW_FULL_VALIDATION.md for the validation
-            # this is built on. Read fresh (not module-level) so a redeploy with a
-            # new env value takes effect without relying on cold-start timing.
+            # Score-reading engine: defaults to copista, not Claude vision, as
+            # of "MEDIANT — P0: Make First-Time Sheet-Music Analysis
+            # Affordable" (2026-11-29) — a real production probe measured a
+            # from-scratch Claude-vision read of a dense, never-before-seen
+            # photo at $0.6-1.5+ for ONE piece, which alone exceeds the
+            # $0.25/take ceiling, while copista costs Modal CPU time only (no
+            # paid API call). MEDIANT_SCORE_ENGINE=page_omr is a staging-only
+            # Modal deployment setting (not a request/payload field — the
+            # frontend API contract is unchanged) that switches to the
+            # page-omr+deskew adapter instead; MEDIANT_SCORE_ENGINE=
+            # claude_vision is the explicit escape hatch back to the old
+            # default (manual A/B check or emergency rollback) — any other
+            # unrecognized value also falls through to Claude vision below,
+            # same fail-safe posture as before this change. See
+            # agent_workspace/PAGE_OMR_DESKEW_FULL_VALIDATION.md and this
+            # round's validation report (Home Alone/cello/trumpet fixtures)
+            # for what each engine's accuracy is built on. Read fresh (not
+            # module-level) so a redeploy with a new env value takes effect
+            # without relying on cold-start timing.
             import os
-            score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "").strip().lower()
+            score_engine = (os.environ.get("MEDIANT_SCORE_ENGINE") or "copista").strip().lower()
             using_page_omr = score_engine == "page_omr"
             using_copista = score_engine == "copista"
 
@@ -12950,13 +13013,17 @@ def _preview_score(body: dict) -> dict:
     # No take-level PaidCallBudget exists here (this isn't inside
     # run_full_analysis) -- reuses the SAME conservative default every
     # other standalone score read in this file uses, so this call can't
-    # run uncapped. At $0.25, a real Claude-vision score-batch read never
-    # fits (see test_cost_control.py's own documented finding: the fixed
-    # max_tokens=64000 output ceiling alone reserves ~$0.9964 regardless of
-    # input size) -- so for the owner-only trial this endpoint effectively
-    # permits page-omr (free, local CPU) and fails closed on Claude vision,
-    # by design, not by accident. No automatic retry and no paid fallback
-    # on any failure path below -- one attempt, one answer.
+    # run uncapped. The default engine (unset MEDIANT_SCORE_ENGINE) is
+    # copista as of 2026-11-29 -- Modal CPU time only, no paid API call,
+    # so this budget effectively never binds on the common path. A real
+    # Claude-vision score-batch read (MEDIANT_SCORE_ENGINE=claude_vision,
+    # or any unrecognized value) can still legitimately fail closed
+    # against this same $0.25 budget on a large/dense first-time read even
+    # after _call_claude_score_batch's max_tokens right-sizing (2000 floor,
+    # 4000/unit, 64000 ceiling -- no longer a flat 64000 regardless of
+    # size, but a genuinely large batch can still hit the ceiling). No
+    # automatic retry and no paid fallback on any failure path below --
+    # one attempt, one answer.
     budget = PaidCallBudget(MEDIANT_MAX_ANALYSIS_SPEND_USD)
     try:
         score = read_score_notes_for_review(pages, start_measure, instrument,
@@ -12996,15 +13063,33 @@ def _preview_score(body: dict) -> dict:
     }
 
 
-@app.function(image=image, timeout=120)
+@app.function(
+    image=image,
+    # timeout=300 (was 120): copista (the default visual-score engine as
+    # of 2026-11-29) was measured at up to ~57s/page in its own validation
+    # round (copista_adapter.py's _TIMEOUT_SECONDS comment) — a multi-page
+    # score at the slow end plus page-download time could exceed the old
+    # 120s HTTP timeout well before hitting any real failure.
+    timeout=300,
+    # memory=4096, cpu=2.0: matches the resource profile copista was
+    # actually benchmarked under on real Modal infrastructure (see
+    # run_full_analysis's own comment on this same pair of settings) —
+    # this function had neither set before, which the benchmark this
+    # round's cost report relies on was never measured against.
+    memory=4096,
+    cpu=2.0,
+)
 @modal.fastapi_endpoint(method="POST", docs=True, requires_proxy_auth=True)
 def preview_score(body: dict) -> dict:
     """Deployable wrapper. See _preview_score. Synchronous (no webhook) —
     a single score read, not a full analysis, so it comfortably fits one
     HTTP request/response cycle. requires_proxy_auth=True: this can
-    trigger a real paid Claude vision call, same posture as analyze/
+    trigger a real paid Claude vision call (MEDIANT_SCORE_ENGINE=
+    claude_vision, or any unrecognized value), same posture as analyze/
     analyze_async/generate_reference_audio_async (see the P0 production
-    security directive this project already completed)."""
+    security directive this project already completed) — though the
+    default engine as of 2026-11-29 is copista, which makes no paid call
+    at all."""
     return _preview_score(body)
 
 

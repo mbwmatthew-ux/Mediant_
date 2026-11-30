@@ -1,5 +1,14 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-30 (3) — Tested the tempo-adaptive chroma/CQT alignment fix: NO-GO, explained
+
+- Implemented the previously-identified fix for the chroma/CQT alignment experiment's known regression on fast pieces (2244, 2289): a tempo-adaptive frame hop (`adaptive_frame_hop_sec`) replacing the old fixed 0.10s value. 7 new regression tests, all passing.
+- Re-ran the real frozen 6-piece set (baseline first, to confirm the regression still reproduces under current `worker.py`, then with the fix) and the full 18-piece false-positive set, same harness, apples-to-apples.
+- **Result: does not fix the regression.** Accuracy on the two targeted pieces was statistically unchanged (2244: 47.1%→46.7%; 2289: 85.4%→84.3%). Root cause: the dominant failure mode is a near-constant one-measure offset (not scattered noise), pointing at the template's single average-tempo assumption, not frame resolution — finer sampling of the same wrong model doesn't help. The hybrid also introduced 6 new false positives on 2244 where production has zero.
+- Broader 18-piece FP check was directionally better in aggregate (8/18 vs 10/18 pieces, 34 vs 38 flags) but not uniform — 3 pieces improved, 3 got worse.
+- Stopped here per the directive, rather than trying another speculative parameter — a real fix would need local/dynamic tempo tracking, a much larger scope.
+- No production code touched (standalone validation scripts only). Zero cost impact. Commit `c1e62c7`. **Verdict: BLOCKED for broader accuracy validation via this specific approach** — the underlying mistake-detection defect remains open.
+
 ## 2026-11-29 (3) — Closed a scoreMimeType review-bypass; re-confirmed the audio-detector accuracy defect is current
 
 - Verified the correction-UI deployment is genuinely live (GitHub deployment API + live bundle check for the new UI strings), per the directive.

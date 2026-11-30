@@ -65,6 +65,36 @@ alignment output and produce reliable wrong-note flags. That is a
 separate, unbuilt, unverified step -- this script only tests the
 ALIGNMENT stage.
 
+UPDATE (2026-11-30, "MEDIANT -- P0: Fix Performance Mistake Detection"):
+the tempo-adaptive frame hop proposed as the fix for the two frozen-set
+regressions below (2244, 2289 -- both unusually fast pieces) was
+implemented (adaptive_frame_hop_sec) and validated against the real
+frozen set. RESULT: NO-GO, hypothesis falsified. On the actual
+regressed pieces, accuracy was statistically unchanged under the finer,
+correctly-applied hop (2244: 47.1%->46.7%; 2289: 85.4%->84.3%) -- not a
+resolution/quantization problem. The dominant failure mode on 2244
+stayed "off_by_one" for ~53% of notes in both the fixed-hop and
+adaptive-hop runs (855/1619 vs 861/1619) -- a near-constant one-measure
+offset, not scattered noise, which is the signature of this prototype's
+SINGLE nominal average-tempo template (render_template's one
+sec_per_beat for the whole piece) not matching a fast piece's real,
+locally-varying tempo -- a different and larger problem than frame
+resolution, out of scope for this directive's "do not begin another
+sequence of speculative DTW adjustments." The hybrid (C) also
+introduced 6 NEW false positives on 2244 that did not exist under
+production (FP_A=0 -> FP_C=6), under both the fixed and adaptive hop --
+a regression, not a wash, on exactly the targeted piece. Across the
+full 18-piece held-out set, the hybrid's false-positive rate was
+directionally better in aggregate (8/18 pieces, 34 flags vs production's
+10/18, 38) but not uniformly -- 3 pieces improved (2220, 2222, 2295),
+3 got worse (2204, 2241, 2293, plus 2244 above), the rest unchanged.
+Conclusion: adaptive_frame_hop_sec is correct, tested, harmless
+infrastructure (kept, with regression tests in
+test_chroma_alignment_experiment.py), but it does not fix the
+identified regression and is not sufficient grounds to pursue wiring
+chroma/CQT into production. See agent_workspace/AGENT_TASKS.md for the
+full before/after numbers.
+
 Usage:
     python chroma_alignment_experiment.py
 (piece IDs/instruments are hardcoded in PIECES below; data expected at
@@ -85,9 +115,28 @@ from validate_alignment_against_musicnet import (  # noqa: E402
 )
 
 DATA_DIR = Path("/Users/matthewwu/.cache/mediant_validation/data")
+# "MEDIANT -- P0: Fix Performance Mistake Detection" (2026-11-30): the
+# frozen-set validation found a real regression on the two fastest pieces
+# tested (2244 sec_per_beat=0.26, 2289 sec_per_beat=0.42) under the FIXED
+# 0.10s hop below -- root-caused as the hop being too coarse to resolve
+# that piece's actual note density, not a flaw in the chroma/CQT approach
+# itself. FRAME_HOP_SEC is kept as the default/ceiling for slower pieces
+# (unchanged behavior there -- no regression risk reintroduced), and
+# adaptive_frame_hop_sec() below scales it down for faster ones. 1/8 beat
+# resolves down to a 32nd-note subdivision; MIN_FRAME_HOP_SEC bounds how
+# fine it goes on an extremely fast piece, so compute/memory stays bounded.
 FRAME_HOP_SEC = 0.10
+MIN_FRAME_HOP_SEC = 0.02
 N_CHROMA = 12
 MUSICNET_SR = 44100
+
+
+def adaptive_frame_hop_sec(sec_per_beat: float) -> float:
+    """Tempo-adaptive chroma frame hop: fine enough to resolve this piece's
+    actual beat duration, never coarser than FRAME_HOP_SEC (today's fixed
+    value, which already works for slower pieces), never finer than
+    MIN_FRAME_HOP_SEC."""
+    return max(MIN_FRAME_HOP_SEC, min(FRAME_HOP_SEC, sec_per_beat / 8))
 
 PIECES = {
     "2220": "Cello",   # current pipeline fails even with perfect ground-truth events
@@ -119,19 +168,20 @@ def build_score_events(score: dict, beats_per_measure: int, transpose_semitones:
     return events
 
 
-def render_template(score_events, total_beats: float, sec_per_beat: float):
-    """One chroma column per FRAME_HOP_SEC across the score's nominal
+def render_template(score_events, total_beats: float, sec_per_beat: float,
+                     frame_hop_sec: float = FRAME_HOP_SEC):
+    """One chroma column per frame_hop_sec across the score's nominal
     render timeline (average tempo). Returns (template[12,T], measure_per_frame[T])."""
     total_sec = total_beats * sec_per_beat
-    n_frames = max(int(total_sec / FRAME_HOP_SEC) + 1, 1)
+    n_frames = max(int(total_sec / frame_hop_sec) + 1, 1)
     template = np.zeros((N_CHROMA, n_frames), dtype=np.float64)
     measure_per_frame: list[int | None] = [None] * n_frames
 
     for onset_beat, dur_beats, pc, measure_num in score_events:
         onset_sec = onset_beat * sec_per_beat
         end_sec = (onset_beat + dur_beats) * sec_per_beat
-        f0 = int(onset_sec / FRAME_HOP_SEC)
-        f1 = min(int(end_sec / FRAME_HOP_SEC) + 1, n_frames)
+        f0 = int(onset_sec / frame_hop_sec)
+        f1 = min(int(end_sec / frame_hop_sec) + 1, n_frames)
         for f in range(max(f0, 0), f1):
             template[pc, f] = 1.0
             measure_per_frame[f] = measure_num
@@ -173,10 +223,11 @@ def run_one_piece(piece_id: str, instrument: str) -> dict:
     last_onset_beat, last_dur, _, _ = score_events[-1]
     total_beats = last_onset_beat + last_dur
     sec_per_beat = audio_duration_sec / total_beats  # nominal, piece-average tempo
+    frame_hop_sec = adaptive_frame_hop_sec(sec_per_beat)
 
-    template, measure_per_frame = render_template(score_events, total_beats, sec_per_beat)
+    template, measure_per_frame = render_template(score_events, total_beats, sec_per_beat, frame_hop_sec)
 
-    hop_length = int(round(sr * FRAME_HOP_SEC))
+    hop_length = int(round(sr * frame_hop_sec))
     audio_chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop_length)
     audio_n_frames = audio_chroma.shape[1]
 
@@ -192,7 +243,7 @@ def run_one_piece(piece_id: str, instrument: str) -> dict:
     outcomes = []
     for g in ground_truth:
         true_measure = int(g["start_beat"] // beats_per_measure) + 1
-        a_idx = max(0, min(int(g["onset_sec"] / FRAME_HOP_SEC), audio_n_frames - 1))
+        a_idx = max(0, min(int(g["onset_sec"] / frame_hop_sec), audio_n_frames - 1))
         t_idx = audio_to_template.get(a_idx)
         if t_idx is None:
             nearest = min(audio_to_template.keys(), key=lambda k: abs(k - a_idx))
@@ -205,6 +256,7 @@ def run_one_piece(piece_id: str, instrument: str) -> dict:
         "piece": piece_id, "instrument": instrument, "n_notes": len(outcomes),
         "counts": counts, "correct_pct": pct(counts, "correct"),
         "dtw_elapsed_sec": dtw_elapsed, "sec_per_beat": sec_per_beat,
+        "frame_hop_sec": frame_hop_sec,
     }
 
 

@@ -63,9 +63,10 @@ def build_chroma_alignment(piece_id, instrument, score, beats_per_measure, y, sr
     last_onset_beat, last_dur, _, _ = score_events[-1]
     total_beats = last_onset_beat + last_dur
     sec_per_beat = audio_duration_sec / total_beats
-    template, measure_per_frame = chroma.render_template(score_events, total_beats, sec_per_beat)
+    frame_hop_sec = chroma.adaptive_frame_hop_sec(sec_per_beat)
+    template, measure_per_frame = chroma.render_template(score_events, total_beats, sec_per_beat, frame_hop_sec)
 
-    hop_length = int(round(sr * chroma.FRAME_HOP_SEC))
+    hop_length = int(round(sr * frame_hop_sec))
     audio_chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop_length)
     audio_n_frames = audio_chroma.shape[1]
 
@@ -79,14 +80,14 @@ def build_chroma_alignment(piece_id, instrument, score, beats_per_measure, y, sr
         audio_to_template.setdefault(a_idx, t_idx)
 
     def time_to_measure(time_sec: float):
-        a_idx = max(0, min(int(time_sec / chroma.FRAME_HOP_SEC), audio_n_frames - 1))
+        a_idx = max(0, min(int(time_sec / frame_hop_sec), audio_n_frames - 1))
         t_idx = audio_to_template.get(a_idx)
         if t_idx is None:
             nearest = min(audio_to_template.keys(), key=lambda k: abs(k - a_idx))
             t_idx = audio_to_template[nearest]
         return measure_per_frame[min(t_idx, len(measure_per_frame) - 1)]
 
-    return time_to_measure, dtw_elapsed
+    return time_to_measure, dtw_elapsed, sec_per_beat, frame_hop_sec
 
 
 def events_to_ns_eval_format(events):
@@ -140,8 +141,8 @@ def run_piece(piece_id):
                                       events_to_ns_eval_format(aligned_a))
 
     # ---- (B) chroma-DTW (ground-truth-onset localization, matches prior report) ----
-    time_to_measure, b_elapsed = build_chroma_alignment(piece_id, instrument, score,
-                                                          beats_per_measure, y, sr)
+    time_to_measure, b_elapsed, sec_per_beat, frame_hop_sec = build_chroma_alignment(
+        piece_id, instrument, score, beats_per_measure, y, sr)
     outcomes_b = []
     for g in ground_truth:
         true_measure = int(g["start_beat"] // beats_per_measure) + 1
@@ -205,6 +206,7 @@ def run_piece(piece_id):
         "injection_valid": inj["valid"], "injection_attempts": len(inj["attempts"]),
         "recall_a": recall_a, "recall_c": recall_c,
         "a_elapsed_sec": a_elapsed, "b_elapsed_sec": b_elapsed,
+        "sec_per_beat": sec_per_beat, "frame_hop_sec": frame_hop_sec,
     }
 
 

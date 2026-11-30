@@ -5,7 +5,36 @@ import { corsHeaders } from '../_shared/cors.ts'
 import { sendEmail, emailWrapper, ctaButton } from '../_shared/email.ts'
 import { resolveWorkerUrl, shouldPauseForMaintenance } from './worker-routing.ts'
 import { modalProxyAuthHeaders } from '../_shared/modal-auth.ts'
-import { isScoreApprovedForGrading, scoreNeedsReview } from '../_shared/score-review-gate.ts'
+import { isScoreApprovedForGrading, looksLikeDeterministicScoreBytes, scoreNeedsReview } from '../_shared/score-review-gate.ts'
+
+// "MEDIANT — Move to Performance-Analysis Accuracy" (2026-11-29): scoreNeedsReview
+// trusts the request body's scoreMimeType, which a caller fully controls —
+// it is not evidence about what is actually stored at scorePath. This peeks
+// the real file's first bytes (service-role signed URL, a storage read, not
+// an AI call) so the review gate below can confirm a claimed "no review
+// needed" against the one signal that can't be spoofed by editing JSON.
+// Any failure (sign, fetch, timeout) returns false — "not proven
+// deterministic" — so the caller always falls back to requiring review.
+async function scoreBytesLookDeterministic(
+  admin: ReturnType<typeof createClient> | undefined,
+  scorePath: string,
+): Promise<boolean> {
+  try {
+    if (!admin) return false
+    const { data: signed } = await admin.storage.from('sheet-music').createSignedUrl(scorePath, 60)
+    if (!signed?.signedUrl) return false
+    const res = await fetch(signed.signedUrl, {
+      headers: { Range: 'bytes=0-63' },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!res.ok && res.status !== 206) return false
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    return looksLikeDeterministicScoreBytes(bytes)
+  } catch (e) {
+    console.warn('[analyze-performance] score byte-sniff failed, defaulting to review-required:', (e as Error)?.message)
+    return false
+  }
+}
 
 // ── Gemini video analysis via Files API ───────────────────────────────────────
 // ── Tempo → seconds per measure ──────────────────────────────────────────────
@@ -1286,9 +1315,19 @@ serve(async (req: Request) => {
     // race this gate exists to close (something could overwrite
     // parsed_notes in between) and would silently defeat the fingerprint
     // check that just ran.
+    // scoreNeedsReview(scoreMimeType) is a fast, trusting check: when the
+    // caller HONESTLY declares an image/PDF mime type, it already correctly
+    // requires review, no extra work needed. It's only the opposite case —
+    // the caller claims a type that would SKIP review — that must not be
+    // taken on faith, since that's exactly the field a spoofed request
+    // would lie about; that case alone pays for one real byte-sniff before
+    // agreeing review can be skipped.
     const earlyScoreCacheKey = safeScorePaths.length > 1 ? safeScorePaths.join('|') : scorePath
     let approvedScoreNotes: unknown = null
-    if (scorePath && scoreNeedsReview(scoreMimeType)) {
+    const earlyNeedsReview = Boolean(scorePath) && (
+      scoreNeedsReview(scoreMimeType) || !(await scoreBytesLookDeterministic(admin, scorePath))
+    )
+    if (scorePath && earlyNeedsReview) {
       const { data: reviewRow } = await admin
         .from('score_cache')
         .select('review_status, review_engine_version, review_fingerprint, parsed_notes')

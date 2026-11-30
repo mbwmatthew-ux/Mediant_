@@ -151,6 +151,33 @@ export function scoreNeedsReview(scoreMimeType: string | null | undefined): bool
   return Boolean(scoreMimeType && /pdf|image/i.test(scoreMimeType))
 }
 
+// "MEDIANT — Move to Performance-Analysis Accuracy" (2026-11-29): scoreNeedsReview
+// above decides from the CLIENT-SUPPLIED scoreMimeType field of the
+// analyze-performance request body — which is just JSON the caller wrote,
+// not evidence about what is actually stored at scorePath. A caller can
+// send any scoreMimeType that doesn't match /pdf|image/i (omit it, or
+// claim "application/xml") while scorePath still names their own real,
+// unreviewed/rejected photo; scoreNeedsReview then returns false and the
+// review-required gate never runs at all, even though worker.py's own
+// sniff_score_kind (run after dispatch, on the REAL bytes) will correctly
+// detect it as a visual score and run a brand-new, never-approved OMR
+// read that gets graded immediately. This is the one trustworthy signal
+// that can't be spoofed by editing a request body: the file's own magic
+// bytes, checked the same way worker.py's sniff_score_kind checks them.
+// Only a confirmed MusicXML/MXL signature may bypass review — anything
+// else (a real image/PDF, unrecognized bytes, or a failed/short read)
+// must fall back to requiring review, never to skipping it.
+export function looksLikeDeterministicScoreBytes(headBytes: Uint8Array): boolean {
+  if (headBytes.length >= 4
+    && headBytes[0] === 0x50 && headBytes[1] === 0x4b && headBytes[2] === 0x03 && headBytes[3] === 0x04) {
+    return true // PK\x03\x04 — a zip container, which is what a real .mxl file is
+  }
+  let start = 0
+  while (start < headBytes.length && headBytes[start] <= 0x20) start++
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(headBytes.slice(start, start + 32))
+  return text.startsWith('<?xml') || text.startsWith('<score-partwise') || text.startsWith('<score-timewise')
+}
+
 // "MEDIANT — Make First-Time Score Uploads Reliable" (2026-11-30):
 // correct-score's 'fetch_current' mode used to 404 when score_cache had
 // no row, or a row with zero measures, for this score_path -- exactly

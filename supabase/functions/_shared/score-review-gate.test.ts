@@ -5,8 +5,8 @@
 import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
   computeTranscriptionFingerprint, currentReviewEngineVersion, isMusicXmlReplacementPath,
-  isScoreApprovedForGrading, isScoreCacheRowProtected, measuresFromScoreCacheRow,
-  ownsScorePath, scoreNeedsReview, shouldCacheScoreParse,
+  isScoreApprovedForGrading, isScoreCacheRowProtected, looksLikeDeterministicScoreBytes,
+  measuresFromScoreCacheRow, ownsScorePath, scoreNeedsReview, shouldCacheScoreParse,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -109,6 +109,28 @@ Deno.test('scoreNeedsReview is true for image and PDF scores', () => {
   assertEquals(scoreNeedsReview('image/jpeg'), true)
   assertEquals(scoreNeedsReview('image/png'), true)
   assertEquals(scoreNeedsReview('application/pdf'), true)
+})
+
+// "MEDIANT — Move to Performance-Analysis Accuracy": the fix for a declared
+// scoreMimeType being untrustworthy for the review-skip decision — this is
+// the actual byte check analyze-performance falls back to.
+Deno.test('[ByteSniff] real MXL/XML signatures are recognized regardless of declared mime type', () => {
+  assertEquals(looksLikeDeterministicScoreBytes(new TextEncoder().encode('<?xml version="1.0"?><score-partwise/>')), true)
+  assertEquals(looksLikeDeterministicScoreBytes(new TextEncoder().encode('   <score-partwise version="4.0">')), true)
+  assertEquals(looksLikeDeterministicScoreBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0])), true)
+})
+
+Deno.test('[ByteSniff] a real photo/PDF never passes as deterministic, no matter what it is named or labeled', () => {
+  // JPEG magic bytes — what an attacker would actually be pointing scorePath at
+  // while spoofing scoreMimeType to something that is not /pdf|image/i.
+  assertEquals(looksLikeDeterministicScoreBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0])), false)
+  // PNG
+  assertEquals(looksLikeDeterministicScoreBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), false)
+  // PDF
+  assertEquals(looksLikeDeterministicScoreBytes(new TextEncoder().encode('%PDF-1.4')), false)
+  // Garbage/unrecognized bytes must also fail safe to "not proven deterministic"
+  assertEquals(looksLikeDeterministicScoreBytes(new Uint8Array([1, 2, 3, 4])), false)
+  assertEquals(looksLikeDeterministicScoreBytes(new Uint8Array([])), false)
 })
 
 Deno.test("[Task2-3] a user owns their own score path", () => {

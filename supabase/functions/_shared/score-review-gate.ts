@@ -118,6 +118,30 @@ export function shouldCacheScoreParse(
   return unresolvedCount === 0 && !isTotalFailure
 }
 
+// "MEDIANT — Optimize the Actual Cost of Performance Analysis" (2026-11-29),
+// finalizing cache integrity: shouldCacheScoreParse above only looks at the
+// SHAPE of the incoming result (empty/errored vs. real) -- it says nothing
+// about what's already sitting in the row being overwritten. A stale or
+// concurrent analysis run can produce a perfectly well-formed, nonempty
+// parse that is nonetheless WRONG for this score_path (wrong engine
+// version, a race against another in-flight read, simply a worse read than
+// what a human already confirmed) -- shouldCacheScoreParse alone would
+// happily let that overwrite a transcription a human already approved or
+// hand-corrected. review_status='approved' and correction_source are both
+// set ONLY by a real human action (review-score's explicit decision,
+// correct-score's explicit submission) -- once either is true, analysis-
+// webhook's own background write must never touch parsed_notes again,
+// regardless of how the incoming result looks. Only correct-score/review-
+// score themselves may move a protected row forward (and correct-score
+// already resets review_status to 'pending' + correction_source on its own
+// write, so a later correction is never blocked by this check).
+export function isScoreCacheRowProtected(
+  existingRow: { review_status?: string | null; correction_source?: string | null } | null,
+): boolean {
+  if (!existingRow) return false
+  return existingRow.review_status === 'approved' || Boolean(existingRow.correction_source)
+}
+
 // Mirrors analyze-performance's own score_cache-eligibility condition
 // exactly (scoreMimeType && /pdf|image/i.test(...)) — this gate must
 // apply to the SAME set of scores that path treats as image/PDF-sourced,

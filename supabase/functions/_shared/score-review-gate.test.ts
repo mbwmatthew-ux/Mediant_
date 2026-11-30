@@ -5,7 +5,8 @@
 import { assertEquals, assertNotEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
   computeTranscriptionFingerprint, currentReviewEngineVersion, isMusicXmlReplacementPath,
-  isScoreApprovedForGrading, ownsScorePath, scoreNeedsReview, shouldCacheScoreParse,
+  isScoreApprovedForGrading, isScoreCacheRowProtected, ownsScorePath, scoreNeedsReview,
+  shouldCacheScoreParse,
   type ScoreReviewEnv, type ScoreReviewRow,
 } from './score-review-gate.ts'
 
@@ -177,4 +178,29 @@ Deno.test('[CacheCorruption] null/undefined parsed_notes is never cacheable', ()
 
 Deno.test('[CacheCorruption] an error set alongside otherwise-real measures is still never cacheable', () => {
   assertEquals(shouldCacheScoreParse({ measures: SCORE_A.measures, error: 'partial failure' }, 0), false)
+})
+
+// "MEDIANT — Optimize the Actual Cost of Performance Analysis" (2026-11-29):
+// a stale or concurrent analysis-webhook write must never overwrite a
+// human-approved or human-corrected row, even with a well-formed, nonempty
+// incoming result.
+Deno.test('[CacheProtection] an approved row is protected, even against a nonempty incoming result', () => {
+  assertEquals(isScoreCacheRowProtected({ review_status: 'approved', correction_source: null }), true)
+})
+
+Deno.test('[CacheProtection] a row with a correction_source is protected, regardless of review_status', () => {
+  assertEquals(isScoreCacheRowProtected({ review_status: 'pending', correction_source: 'manual_edit' }), true)
+  assertEquals(isScoreCacheRowProtected({ review_status: null, correction_source: 'replace_file' }), true)
+})
+
+Deno.test('[CacheProtection] a pending, uncorrected row is NOT protected (a legitimate first/fresh read may write it)', () => {
+  assertEquals(isScoreCacheRowProtected({ review_status: 'pending', correction_source: null }), false)
+})
+
+Deno.test('[CacheProtection] a rejected, uncorrected row is NOT protected', () => {
+  assertEquals(isScoreCacheRowProtected({ review_status: 'rejected', correction_source: null }), false)
+})
+
+Deno.test('[CacheProtection] no existing row at all is NOT protected (first-ever write for this score_path)', () => {
+  assertEquals(isScoreCacheRowProtected(null), false)
 })

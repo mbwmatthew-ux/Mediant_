@@ -1,5 +1,14 @@
 # Changelog — Practapal (formerly Mediant)
 
+## 2026-11-30 (4) — Decisive diagnostic: the mistake-detection failure is in the comparator, not alignment
+
+- Ran the one decisive diagnostic the directive asked for: real CREPE events, measure assignment via DTW vs via MusicNet's own independently-verified ground-truth timing (bypassing DTW, not grading it) — same unmodified `find_wrong_note_candidates` both ways.
+- **Result: verified alignment changed nothing.** Recall on 6 pre-built real injected-mistake fixtures stayed 0/6 either way. False positives on the full 18-piece correct-performance set were slightly worse with verified alignment (11/18, 41 flags) than with DTW (10/18, 38) — not better. Alignment is not the bottleneck.
+- Followed up on why: CREPE accurately detects the real injected wrong pitch in all 6 cases (65-89% confidence) — not an audio-event failure. Traced the suppression to two concrete mechanisms inside `find_wrong_note_candidates` itself: (1) the squeak filter's own confidence threshold (70) sits above the main evidence gate's (65), discarding real evidence in that band as a false squeak (3/6 cases); (2) the measure-wide "far enough from every pitch in the bar" tolerance also excuses a genuine wrong note whenever it lands near some unrelated pitch elsewhere in a dense measure (6/6 cases, confirmed).
+- Separately diagnosed the persistent one-measure offset without assuming a cause: not pickup/numbering (starts near zero), not tempo drift (not monotonic) — a sharp, localized DTW derailment during dense/fast passages that recovers afterward, consistent with CREPE's already-known event-extraction unreliability there.
+- **Decision:** fix the comparator's measure-wide pitch tolerance (the 6/6-confirmed mechanism) as the single highest-value next correction, with the squeak-filter dead zone as a smaller complementary fix. No new alignment algorithm. Not implemented this round — diagnosis and decision only, per the directive.
+- No production code touched. 3 new diagnostic scripts, zero paid API calls. Commit `282ad92`.
+
 ## 2026-11-30 (3) — Tested the tempo-adaptive chroma/CQT alignment fix: NO-GO, explained
 
 - Implemented the previously-identified fix for the chroma/CQT alignment experiment's known regression on fast pieces (2244, 2289): a tempo-adaptive frame hop (`adaptive_frame_hop_sec`) replacing the old fixed 0.10s value. 7 new regression tests, all passing.

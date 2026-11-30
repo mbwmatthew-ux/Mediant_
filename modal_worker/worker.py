@@ -455,6 +455,22 @@ MEDIANT_MAX_REFERENCE_AUDIO_SPEND_USD = float(
 # claude-sonnet-5, standard pricing (the $2/$10 intro rate expired 2026-08-31).
 CLAUDE_SONNET_5_INPUT_PER_TOKEN = 3.00 / 1_000_000
 CLAUDE_SONNET_5_OUTPUT_PER_TOKEN = 15.00 / 1_000_000
+# claude-haiku-5-5, standard tier pricing (<=100K-token prompts; this
+# pipeline's calls are nowhere near that). Used by the coaching call only
+# (see compare_and_coach_claude's CLAUDE_MODEL) -- "MEDIANT — Optimize the
+# Actual Cost of Performance Analysis" (2026-11-29): a bounded, explicitly-
+# approved real comparison (2 real production takes' already-evidenced
+# facts, same prompt, Haiku vs. the real Sonnet output already shipped for
+# those exact facts) found Haiku MORE compliant with this prompt's own
+# explicit rules (no hedging language despite being told every issue is
+# confirmed; titles within the stated word count; intonation titles
+# correctly opening with "Sharp"/"Flat" instead of a forbidden cents
+# number; far fewer notation terms not present in "observed") while
+# costing roughly 40-45x less on these two real cases ($0.0007 vs. a real
+# Sonnet cost of ~$0.03 on the smaller case; $0.0029 vs. ~$0.13 on the
+# densest real case on file, 40 issues). Full comparison in AGENT_TASKS.md.
+CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN = 0.10 / 1_000_000
+CLAUDE_HAIKU_5_5_OUTPUT_PER_TOKEN = 0.50 / 1_000_000
 # gemini-2.5-flash, per this session's own verified research (see
 # modal_worker/evaluate_gemini_crosscheck.py, same constants, same source).
 GEMINI_FLASH_INPUT_PER_TOKEN = 0.30 / 1_000_000
@@ -511,7 +527,23 @@ class PaidCallBudget:
             return self._spent_usd
 
 
-def actual_claude_call_cost_usd(input_tokens: int, output_tokens: int) -> float:
+def actual_claude_call_cost_usd(input_tokens: int, output_tokens: int,
+                                 model: str = "claude-sonnet-5") -> float:
+    """
+    `model` defaults to claude-sonnet-5 so every PRE-EXISTING call site
+    (score reads, resolution/recovery calls -- all still Sonnet) behaves
+    identically without passing it. Only the coaching call (claude-haiku-5-5,
+    see CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN's own comment) passes a model
+    explicitly. Before this, every Claude call -- regardless of which
+    model it actually hit -- was priced at Sonnet's rate; that was
+    harmless while only Sonnet was ever used, but would have silently
+    OVERSTATED Haiku's real cost ~10-30x the moment this function started
+    being called for it, hiding the real savings from both the admission
+    gate and any later accounting of what a take actually costs.
+    """
+    if model == "claude-haiku-5-5":
+        return (input_tokens * CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN
+                + output_tokens * CLAUDE_HAIKU_5_5_OUTPUT_PER_TOKEN)
     return (input_tokens * CLAUDE_SONNET_5_INPUT_PER_TOKEN
             + output_tokens * CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)
 
@@ -546,7 +578,7 @@ def reserve_claude_call_budget(client, model: str, messages: list, max_output_to
     except Exception as e:
         print(f"[count_tokens] Claude input count failed — failing closed, no request sent: {e}")
         return 0.0, False
-    reserved_usd = actual_claude_call_cost_usd(input_tokens, max_output_tokens)
+    reserved_usd = actual_claude_call_cost_usd(input_tokens, max_output_tokens, model=model)
     if not budget.try_reserve(reserved_usd):
         print(f"[count_tokens] budget exhausted (remaining=${budget.remaining_usd():.4f}, "
               f"this call's reservation=${reserved_usd:.4f}, counted input_tokens={input_tokens})")
@@ -9512,7 +9544,25 @@ def compare_and_coach_claude(
     _LAST_SKIPPED_UNRESOLVED_MEASURES = sorted(unresolved_measures)
 
     import anthropic as ac, re
-    CLAUDE_MODEL = "claude-sonnet-5"
+    # Switched from claude-sonnet-5 2026-11-29 ("MEDIANT — Optimize the
+    # Actual Cost of Performance Analysis"): this call already hands Claude
+    # every musical fact pre-computed (type/location/"observed" per issue)
+    # and asks only for a tightly-bounded title+body per issue -- closer to
+    # templated writing than open-ended reasoning, which is exactly the
+    # shape a cheaper model should handle well. Validated with a bounded,
+    # explicitly-approved real comparison (not assumed): the identical
+    # prompt, built from two real production takes' already-evidenced
+    # facts, sent once each to Haiku and compared against the REAL Sonnet
+    # output already shipped for those same facts. Haiku was MORE
+    # compliant with this prompt's own rules on every axis checked (no
+    # hedging language despite "state as fact"; stayed within the 40-word
+    # body limit where Sonnet's real output averaged 70-86 words; correct
+    # "Sharp"/"Flat"-opening intonation titles where Sonnet's real titles
+    # put a forbidden cents number in 13/13 intonation flags instead;
+    # far fewer notation terms asserted that weren't in "observed") while
+    # costing ~40-45x less on those two real cases. See
+    # CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN's own comment for the cost figures.
+    CLAUDE_MODEL = "claude-haiku-5-5"
     allowed_types = {
         "intonation", "timing", "rhythm", "articulation", "dynamics",
         "voicing", "phrasing", "tone", "error", "posture", "technique",
@@ -11035,17 +11085,21 @@ Return JSON only (no markdown):
     try:
         _coach_client = ac.Anthropic(api_key=anthropic_api_key)
         _coach_messages = [{"role": "user", "content": coach_prompt}]
-        # Right-sized from real usage (P0 economic-usability pass, 2026-11-26),
-        # not a guess: the densest real coaching call on file (40 flags, two
-        # independent live validation runs) used 8,351 and 4,884 output
-        # tokens. 12,000 keeps ~44% headroom over the largest ever observed
-        # while cutting this call's worst-case reservation from $0.24 to
-        # $0.18 -- the difference that lets the cached-score path fit under
-        # the $0.25 job budget. If a real response is ever actually cut off
-        # at this ceiling, stop_reason=="max_tokens" below catches it and the
-        # existing repair_truncated_json path (shared with the score-read
-        # call) salvages only fully-closed coaching entries, never a
-        # truncated one -- same safety net, not new code.
+        # Ceiling originally right-sized from real Sonnet usage (P0
+        # economic-usability pass, 2026-11-26): the densest real coaching
+        # call on file (40 flags) used 8,351 and 4,884 output tokens, so
+        # 12,000 keeps ~44% headroom over the largest ever observed. Left
+        # unchanged after the 2026-11-29 Sonnet->Haiku switch -- real Haiku
+        # output on the same 40-flag shape (bounded validation run) was
+        # only 5,340 tokens, well inside this ceiling, and at Haiku's
+        # $0.50/1M-output rate the worst-case reservation at 12,000 is
+        # ~$0.006, not the $0.18 it was at Sonnet rates -- no further
+        # tightening is needed for cost, this margin is now nearly free.
+        # If a real response is ever actually cut off at this ceiling,
+        # stop_reason=="max_tokens" below catches it and the existing
+        # repair_truncated_json path (shared with the score-read call)
+        # salvages only fully-closed coaching entries, never a truncated
+        # one -- same safety net, not new code.
         _COACH_MAX_TOKENS = 12_000
         _coach_reserved_usd, _coach_budget_ok = reserve_claude_call_budget(
             _coach_client, CLAUDE_MODEL, _coach_messages, max_output_tokens=_COACH_MAX_TOKENS, budget=budget)
@@ -11063,7 +11117,7 @@ Return JSON only (no markdown):
                   f"input_tokens={usage.input_tokens} output_tokens={usage.output_tokens}")
             if budget is not None:
                 budget.settle(_coach_reserved_usd, actual_claude_call_cost_usd(
-                    usage.input_tokens, usage.output_tokens))
+                    usage.input_tokens, usage.output_tokens, model=CLAUDE_MODEL))
         # See _call_claude_score_batch: adaptive thinking can put a thinking
         # block before the text block, so filter by type rather than index.
         coach_raw = "".join(block.text for block in msg.content if block.type == "text")

@@ -35,6 +35,7 @@ CALL_COUNT = {"create": 0, "stream": 0, "count_tokens": 0}
 STREAM_USAGE = {"input_tokens": 1000, "output_tokens": 500}  # fixed per fake call
 COUNT_TOKENS_CONFIG = {"input_tokens": 1200, "should_fail": False}
 CREATE_RESPONSE_CONFIG = {"truncate_after_entries": None, "output_tokens": 500}
+LAST_CREATE_MODEL = {"model": None}  # records which model .create() was actually called with
 
 
 class _FakeTokenCount:
@@ -85,6 +86,7 @@ class _FakeMessages:
 
     def create(self, **kw):
         CALL_COUNT["create"] += 1
+        LAST_CREATE_MODEL["model"] = kw.get("model")
         prompt = kw["messages"][0]["content"]
         idxs = [int(x) for x in re.findall(r'^\[(\d+)\] ', prompt, re.M)]
         full = json.dumps({"coaching": [{"i": i, "title": f"T{i}", "body": "A. B."} for i in idxs]})
@@ -410,6 +412,9 @@ flags_normal = w.compare_and_coach_claude(
     dtw_verified=True, budget=funded_coach_budget)
 check("a normally-funded analysis still gets the real coaching call", "create calls=1",
       CALL_COUNT["create"] == 1, f"got {CALL_COUNT['create']}")
+check("the real coaching call actually used claude-haiku-5-5 (2026-11-29 model switch), "
+      "not claude-sonnet-5", "claude-haiku-5-5",
+      LAST_CREATE_MODEL["model"] == "claude-haiku-5-5", f"got {LAST_CREATE_MODEL['model']}")
 check("a normally-funded analysis produces the same flag count as with no budget at all",
       f"= {len(flags_degraded)} flags", len(flags_normal) == len(flags_degraded),
       f"funded={len(flags_normal)} degraded={len(flags_degraded)}")
@@ -514,6 +519,30 @@ JOB_BUDGET_USD = w.MEDIANT_MAX_ANALYSIS_SPEND_USD
 check("the enforced default is the approved $0.25 owner-test figure, not the old $3.50",
       "0.25", abs(JOB_BUDGET_USD - 0.25) < 1e-9, f"got {JOB_BUDGET_USD}")
 
+# actual_claude_call_cost_usd must price each model at ITS OWN real rate --
+# before this fix it silently priced every Claude call at Sonnet's rate
+# regardless of which model actually ran, which would have overstated
+# Haiku's real cost ~10-30x the moment the coaching call switched to it.
+check("actual_claude_call_cost_usd defaults to claude-sonnet-5 pricing when no model is given "
+      "(every pre-existing call site -- score reads, resolution/recovery -- stays unchanged)",
+      f"${1000 * w.CLAUDE_SONNET_5_INPUT_PER_TOKEN + 500 * w.CLAUDE_SONNET_5_OUTPUT_PER_TOKEN:.6f}",
+      abs(w.actual_claude_call_cost_usd(1000, 500)
+          - (1000 * w.CLAUDE_SONNET_5_INPUT_PER_TOKEN + 500 * w.CLAUDE_SONNET_5_OUTPUT_PER_TOKEN)) < 1e-9,
+      f"got {w.actual_claude_call_cost_usd(1000, 500)}")
+check("actual_claude_call_cost_usd prices claude-haiku-5-5 at its own real rate "
+      "($0.10/$0.50 per 1M, not Sonnet's $3/$15)",
+      f"${1000 * w.CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN + 500 * w.CLAUDE_HAIKU_5_5_OUTPUT_PER_TOKEN:.6f}",
+      abs(w.actual_claude_call_cost_usd(1000, 500, model="claude-haiku-5-5")
+          - (1000 * w.CLAUDE_HAIKU_5_5_INPUT_PER_TOKEN + 500 * w.CLAUDE_HAIKU_5_5_OUTPUT_PER_TOKEN)) < 1e-9,
+      f"got {w.actual_claude_call_cost_usd(1000, 500, model='claude-haiku-5-5')}")
+check("claude-haiku-5-5 is genuinely cheaper than claude-sonnet-5 for the same token counts "
+      "(confirms the model-aware pricing isn't a no-op)",
+      "haiku < sonnet",
+      w.actual_claude_call_cost_usd(1000, 500, model="claude-haiku-5-5")
+      < w.actual_claude_call_cost_usd(1000, 500, model="claude-sonnet-5"),
+      f"haiku=${w.actual_claude_call_cost_usd(1000, 500, model='claude-haiku-5-5'):.6f} "
+      f"sonnet=${w.actual_claude_call_cost_usd(1000, 500, model='claude-sonnet-5'):.6f}")
+
 # Uncached path: 3 parallel _call_claude_score_batch reads, each max_tokens=64000.
 # Realistic counted input for one photographed score page + prompt, per this
 # session's own real production log (see the P0 hotfix deployment round):
@@ -539,14 +568,20 @@ check(f"ONE realistic score-batch reservation (${one_score_batch_reservation:.4f
 # branch either) -- reported separately as the worst case, not conflated
 # with the common path.
 # Coaching: right-sized this pass from 16,000 to 12,000 (see the max_tokens
-# comment at its call site) -- real max observed output 8,351 tokens.
+# comment at its call site) -- real max observed output 8,351 tokens
+# (Sonnet). 2026-11-29: switched model to claude-haiku-5-5 (bounded,
+# explicitly-approved real comparison found it more compliant with this
+# prompt's own rules, not just cheaper -- see CLAUDE_HAIKU_5_5_INPUT_PER_
+# TOKEN's comment) -- the reservation below now prices against Haiku's
+# real $0.10/$0.50-per-1M rates, not Sonnet's, matching the real call.
 # Realistic counted inputs from the same real production log used above:
 # Gemini ~8,358 tokens (video+text), coaching ~1,946 tokens.
 REALISTIC_GEMINI_INPUT_TOKENS = 8_358
 REALISTIC_COACHING_INPUT_TOKENS = 1_946
 gemini_typical_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 16_384)
 gemini_worstcase_reservation = w.actual_gemini_call_cost_usd(REALISTIC_GEMINI_INPUT_TOKENS, 40_000)
-coaching_reservation = w.actual_claude_call_cost_usd(REALISTIC_COACHING_INPUT_TOKENS, 12_000)
+coaching_reservation = w.actual_claude_call_cost_usd(
+    REALISTIC_COACHING_INPUT_TOKENS, 12_000, model="claude-haiku-5-5")
 
 cached_budget_typical = w.PaidCallBudget(JOB_BUDGET_USD)
 fits_gemini_typical = cached_budget_typical.try_reserve(gemini_typical_reservation)
@@ -563,11 +598,17 @@ check(f"cached-score path, TYPICAL case: Gemini (${gemini_typical_reservation:.4
 cached_budget_worst = w.PaidCallBudget(JOB_BUDGET_USD)
 fits_gemini_worst = cached_budget_worst.try_reserve(gemini_worstcase_reservation)
 fits_coaching_after_worst = cached_budget_worst.try_reserve(coaching_reservation) if fits_gemini_worst else False
+# Used to be "does NOT both fit" at Sonnet coaching rates ($0.1025 + $0.1858
+# = $0.2883 > $0.25). The 2026-11-29 Haiku switch (coaching reservation
+# $0.1858 -> $0.0062) means even Gemini's rare 40,000-token fallback
+# config now fits comfortably alongside it -- a real improvement, not a
+# regression; this check now proves that instead.
 check(f"cached-score path, WORST case: Gemini (${gemini_worstcase_reservation:.4f}, "
       f"the rare 40000-token thinkingConfig-rejected fallback) + coaching "
       f"(${coaching_reservation:.4f}) = ${gemini_worstcase_reservation + coaching_reservation:.4f} "
       f"against the ${JOB_BUDGET_USD:.2f} job budget",
-      "does NOT both fit", not (fits_gemini_worst and fits_coaching_after_worst),
+      "BOTH fit (was the one case that didn't, before the Haiku switch)",
+      fits_gemini_worst and fits_coaching_after_worst,
       f"gemini_fits={fits_gemini_worst} coaching_fits={fits_coaching_after_worst} "
       f"total=${gemini_worstcase_reservation + coaching_reservation:.4f}")
 
